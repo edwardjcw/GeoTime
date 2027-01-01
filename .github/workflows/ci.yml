@@ -86,7 +86,8 @@ jobs:
 
   e2e:
     name: E2E
-    runs-on: ubuntu-latest
+    # Playwright 1.58 cannot install Chromium on Ubuntu 26.04, which ubuntu-latest now is.
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
       GEOTIME_PERF_LOG_DIR: ${{ github.workspace }}/test-output/perf-logs
