@@ -3,6 +3,14 @@
 // cross-section panel, and a semi-transparent HUD bar.  All DOM is created
 // programmatically.
 
+import {
+  formatPlateTectonicsOnsetGa,
+  isPrePlateTectonicsOnset,
+  plateLayerButtonLabel,
+  plateLayerButtonTooltip,
+  plateTectonicsOnsetHelpText,
+} from '../plate-tectonics-labels';
+
 export interface InspectInfo {
   lat: number;
   lon: number;
@@ -20,6 +28,11 @@ export interface InspectInfo {
   organicCarbon: number;
   reefPresent: boolean;
 }
+
+/** Heights of the panels stacked along the bottom edge (px). */
+const TIMELINE_HEIGHT = 40;
+const CROSS_SECTION_HEIGHT = 320;
+const HUD_HEIGHT = 36;
 
 export class AppShell {
   // ── Root containers ─────────────────────────────────────────────────────
@@ -41,6 +54,8 @@ export class AppShell {
   private newPlanetBtn: HTMLButtonElement;
   private rateSlider: HTMLInputElement;
   private rateLabel: HTMLSpanElement;
+  private plateOnsetInput: HTMLInputElement;
+  private _plateTectonicsOnsetMa = -3800;
 
   // ── Cross-Section elements ──────────────────────────────────────────────
   private drawBtn: HTMLButtonElement;
@@ -134,6 +149,7 @@ export class AppShell {
   private _llmSetupPanelEl: HTMLElement = document.createElement('div');
   private _llmSettingsChangedCb: ((provider: string, settings?: { apiKey?: string; model?: string; baseUrl?: string }) => void) | null = null;
   private _llmSetupCb: ((provider: string) => void) | null = null;
+  private _llmOpenCb: (() => void) | null = null;
 
   // ── Callbacks ───────────────────────────────────────────────────────────
   private newPlanetCb: (() => void) | null = null;
@@ -158,6 +174,9 @@ export class AppShell {
   private _descModal: HTMLElement = document.createElement('div');
   private _descModalVisible = false;
   private _descOpenCb: (() => void) | null = null;
+  private _descCloseCb: (() => void) | null = null;
+  private _descOutsideHandler: ((e: MouseEvent) => void) | null = null;
+  private _descOutsideTimer: ReturnType<typeof setTimeout> | undefined;
 
   // ── Event layer controls (Phase D6) ─────────────────────────────────────
   private _eventLayerGroup: HTMLElement = document.createElement('div');
@@ -295,7 +314,6 @@ export class AppShell {
     // ── Layer legend panel (floating, lower-left, hidden by default) ──────
     this.legendPanel = el('div', {
       position: 'absolute',
-      bottom: '48px',
       left: '12px',
       minWidth: '150px',
       background: 'rgba(10,10,14,0.88)',
@@ -742,8 +760,10 @@ export class AppShell {
       position: 'absolute',
       top: '36px',
       right: '0',
-      bottom: '0',
       width: '260px',
+      // Padding and border count towards the width, so the toggle tab at
+      // right: 260px sits beside the sidebar instead of over its buttons.
+      boxSizing: 'border-box',
       background: 'rgba(10,10,14,0.88)',
       borderLeft: '1px solid rgba(255,255,255,0.08)',
       padding: '16px 14px',
@@ -764,6 +784,44 @@ export class AppShell {
     styleBtn(this.newPlanetBtn, true);
     this.newPlanetBtn.addEventListener('click', () => this.newPlanetCb?.());
     this.sidebar.appendChild(this.newPlanetBtn);
+
+    // -- Plate-tectonics onset (Ga ago; used on next planet generation)
+    const onsetGroup = el('div', {
+      display: 'flex',
+      flexDirection: 'column',
+      gap: '4px',
+      marginTop: '4px',
+    });
+    const onsetLabel = document.createElement('span');
+    onsetLabel.textContent = 'Plate tectonics onset (Ga ago)';
+    onsetLabel.title = plateTectonicsOnsetHelpText();
+    onsetLabel.style.opacity = '0.6';
+    onsetLabel.style.fontSize = '11px';
+    const onsetHelp = document.createElement('span');
+    onsetHelp.textContent = 'Hadean: no modern plates — see docs/research-landmass-plate-boundaries.md';
+    onsetHelp.title = plateTectonicsOnsetHelpText();
+    Object.assign(onsetHelp.style, {
+      fontSize: '10px',
+      opacity: '0.5',
+      lineHeight: '1.3',
+    });
+    this.plateOnsetInput = document.createElement('input');
+    this.plateOnsetInput.type = 'number';
+    this.plateOnsetInput.min = '0.5';
+    this.plateOnsetInput.max = '4.5';
+    this.plateOnsetInput.step = '0.1';
+    this.plateOnsetInput.value = '3.8';
+    Object.assign(this.plateOnsetInput.style, {
+      width: '100%',
+      background: 'rgba(255,255,255,0.06)',
+      color: '#ddd',
+      border: '1px solid rgba(255,255,255,0.15)',
+      borderRadius: '4px',
+      padding: '4px 6px',
+      fontSize: '12px',
+    });
+    onsetGroup.append(onsetLabel, this.plateOnsetInput, onsetHelp);
+    this.sidebar.appendChild(onsetGroup);
 
     // -- Save / Load state buttons
     const saveLoadRow = el('div', { display: 'flex', gap: '6px' });
@@ -881,8 +939,7 @@ export class AppShell {
     this._eventLayerToggleBtn.addEventListener('click', () => {
       this._eventLayerActive = !this._eventLayerActive;
       this._eventLayerToggleBtn.style.background = this._eventLayerActive ? '#a62' : 'rgba(255,255,255,0.08)';
-      // Show the dropdown whenever event layers is active (even if no types yet).
-      this._eventLayerSelect.style.display = this._eventLayerActive && this._eventLayerSelect.options.length > 0 ? 'block' : 'none';
+      this._eventLayerSelect.style.display = this._eventLayerActive ? 'block' : 'none';
       const type = this._eventLayerActive ? (this._eventLayerSelect.value || null) : null;
       this._eventLayerChangeCb?.(type);
     });
@@ -919,8 +976,7 @@ export class AppShell {
       position: 'absolute',
       left: '0',
       right: '0',
-      bottom: '0',
-      height: '40px',
+      height: `${TIMELINE_HEIGHT}px`,
       background: 'rgba(10,10,14,0.85)',
       borderTop: '1px solid rgba(255,255,255,0.10)',
       display: 'flex',
@@ -959,7 +1015,8 @@ export class AppShell {
       left: '0',
       right: '0',
       bottom: '0',
-      height: '320px',
+      boxSizing: 'border-box',
+      height: `${CROSS_SECTION_HEIGHT}px`,
       background: 'rgba(10,10,14,0.95)',
       borderTop: '1px solid rgba(255,255,255,0.12)',
       display: 'none',
@@ -1057,7 +1114,6 @@ export class AppShell {
     // ── Sidebar toggle tab ────────────────────────────────────────────────
     this.sidebarToggle = el('div', {
       position: 'absolute',
-      top: '50%',
       right: '260px',
       transform: 'translateY(-50%)',
       width: '22px',
@@ -1077,6 +1133,22 @@ export class AppShell {
     this.sidebarToggle.textContent = '▶';
     this.sidebarToggle.addEventListener('click', () => this.toggleSidebar());
     this.root.appendChild(this.sidebarToggle);
+
+    this.layoutBottomPanels();
+  }
+
+  /**
+   * Stack the bottom panels: cross-section (when open), then the timeline, then
+   * whatever sits above them. Keeps them from covering the end of the sidebar.
+   */
+  private layoutBottomPanels(): void {
+    const timelineBottom = this.crossSectionOpen ? CROSS_SECTION_HEIGHT : 0;
+    const free = timelineBottom + TIMELINE_HEIGHT;
+    this.timelineStrip.style.bottom = `${timelineBottom}px`;
+    this.sidebar.style.bottom = `${free}px`;
+    this.legendPanel.style.bottom = `${free + 8}px`;
+    // Centre the tab on the visible part of the sidebar.
+    this.sidebarToggle.style.top = `calc(50% + ${(HUD_HEIGHT - free) / 2}px)`;
   }
 
   // ── Public API ──────────────────────────────────────────────────────────
@@ -1109,6 +1181,34 @@ export class AppShell {
     } else {
       this.timeEl.textContent = `Time: ${timeMa.toFixed(3)} Ma`;
     }
+    this.setPlateTectonicsRegime(this._plateTectonicsOnsetMa, timeMa);
+  }
+
+  /** Plate-tectonics onset in Ga ago (positive), for planet generation. */
+  getPlateTectonicsOnsetGa(): number {
+    const val = Number(this.plateOnsetInput.value);
+    return Number.isFinite(val) && val > 0 ? val : 3.8;
+  }
+
+  /** Update plate layer toggle label/dimming for pre-onset (proto-lithosphere) era. */
+  setPlateTectonicsRegime(onsetMa: number, currentTimeMa: number): void {
+    const onsetChanged = onsetMa !== this._plateTectonicsOnsetMa;
+    this._plateTectonicsOnsetMa = onsetMa;
+    const onsetGa = formatPlateTectonicsOnsetGa(onsetMa);
+    const preOnset = isPrePlateTectonicsOnset(currentTimeMa, onsetMa);
+    const platesBtn = this.layerToggles.get('plates');
+    if (platesBtn) {
+      platesBtn.textContent = plateLayerButtonLabel(onsetMa, currentTimeMa);
+      platesBtn.style.opacity = preOnset ? '0.45' : '1';
+      platesBtn.title = plateLayerButtonTooltip(onsetMa, currentTimeMa);
+    }
+    if (onsetChanged) {
+      this.plateOnsetInput.value = onsetGa;
+    }
+  }
+
+  isPlateTectonicsPreOnset(currentTimeMa: number): boolean {
+    return isPrePlateTectonicsOnset(currentTimeMa, this._plateTectonicsOnsetMa);
   }
 
   setPaused(paused: boolean): void {
@@ -1211,6 +1311,30 @@ export class AppShell {
     }
   }
 
+  /** Whether the wind particle toggle is currently on. */
+  isWindActive(): boolean {
+    return this._windActive;
+  }
+
+  /** Whether a layer overlay toggle is currently active. */
+  isLayerActive(name: string): boolean {
+    return this.activeLayers.has(name);
+  }
+
+  /**
+   * Update a layer button's active state without firing the toggle callback.
+   * Used when switching between mutually exclusive overlays.
+   */
+  setLayerActive(name: string, active: boolean): void {
+    if (active) {
+      this.activeLayers.add(name);
+    } else {
+      this.activeLayers.delete(name);
+    }
+    const btn = this.layerToggles.get(name);
+    if (btn) btn.style.background = active ? '#2a6' : 'rgba(255,255,255,0.08)';
+  }
+
   /**
    * Programmatically deactivate a layer (e.g., when play is clicked).
    * Updates the button visual state and fires the toggle callback.
@@ -1262,12 +1386,14 @@ export class AppShell {
   showCrossSection(): void {
     this.crossSectionOpen = true;
     this.crossSectionPanel.style.display = 'flex';
+    this.layoutBottomPanels();
   }
 
   /** Hide the cross-section panel. */
   hideCrossSection(): void {
     this.crossSectionOpen = false;
     this.crossSectionPanel.style.display = 'none';
+    this.layoutBottomPanels();
   }
 
   /** Get the cross-section canvas for rendering. */
@@ -1286,9 +1412,15 @@ export class AppShell {
   }
 
   /** Set the draw button state (active mode). */
-  setDrawMode(active: boolean): void {
+  setDrawMode(active: boolean, pointCount = 0): void {
     this.drawBtn.style.background = active ? '#c84' : 'rgba(255,255,255,0.08)';
-    this.drawBtn.textContent = active ? '✏️ Click Globe to Draw' : '✏️ Draw Cross-Section';
+    if (!active) {
+      this.drawBtn.textContent = '✏️ Draw Cross-Section';
+    } else if (pointCount >= 1) {
+      this.drawBtn.textContent = `✏️ Click 2nd Point (${pointCount}/2)`;
+    } else {
+      this.drawBtn.textContent = '✏️ Click 1st Point on Globe';
+    }
   }
 
   // ── Inspect Panel API ──────────────────────────────────────────────────
@@ -1305,7 +1437,7 @@ export class AppShell {
       ['Elevation', `${info.elevation.toFixed(0)} m`],
       ['Crust Thickness', `${info.crustThickness.toFixed(1)} km`],
       ['Rock Type', info.rockType],
-      ['Rock Age', `${info.rockAge.toFixed(1)} Ma`],
+      ['Rock Age', `${info.rockAge.toFixed(1)} million years`],
       ['Plate ID', `${info.plateId}`],
       ['Soil Order', info.soilOrder],
       ['Soil Depth', `${info.soilDepth.toFixed(2)} m`],
@@ -1358,6 +1490,11 @@ export class AppShell {
     this._descOpenCb = cb;
   }
 
+  /** Register callback for the description modal being closed by the user. */
+  onDescribeClose(cb: () => void): void {
+    this._descCloseCb = cb;
+  }
+
   /** Show the description modal with a loading spinner. */
   showDescriptionModal(): void {
     this._descModal.innerHTML = '';
@@ -1385,14 +1522,22 @@ export class AppShell {
     this._descModal.style.display = 'flex';
     this._descModalVisible = true;
 
-    // Close on outside click
+    // Close on outside click. Attached late so the click that opened the modal
+    // does not close it; re-opening replaces the previous listener.
+    this._removeDescOutsideHandler();
     const onOutside = (e: MouseEvent) => {
-      if (!this._descModal.contains(e.target as Node)) {
-        this.hideDescriptionModal();
-        document.removeEventListener('click', onOutside);
-      }
+      if (!this._descModal.contains(e.target as Node)) this.hideDescriptionModal();
     };
-    setTimeout(() => document.addEventListener('click', onOutside), 100);
+    this._descOutsideHandler = onOutside;
+    this._descOutsideTimer = setTimeout(() => document.addEventListener('click', onOutside), 100);
+  }
+
+  private _removeDescOutsideHandler(): void {
+    clearTimeout(this._descOutsideTimer);
+    if (this._descOutsideHandler) {
+      document.removeEventListener('click', this._descOutsideHandler);
+      this._descOutsideHandler = null;
+    }
   }
 
   /** Populate the description modal with a full DescriptionResponse. */
@@ -1532,8 +1677,11 @@ export class AppShell {
 
   /** Hide (but don't destroy) the description modal. */
   hideDescriptionModal(): void {
+    this._removeDescOutsideHandler();
+    if (!this._descModalVisible) return;
     this._descModal.style.display = 'none';
     this._descModalVisible = false;
+    this._descCloseCb?.();
   }
 
   // ── Event Layer API (Phase D6) ─────────────────────────────────────────
@@ -1545,10 +1693,20 @@ export class AppShell {
 
   /** Populate the event layer type dropdown with available types. */
   setEventLayerTypes(types: string[]): void {
+    // Called after every tick: leave an unchanged list alone so an open dropdown
+    // stays open, and keep the user's selection when the list does change.
+    const current = Array.from(this._eventLayerSelect.options)
+      .filter((o) => o.value !== '')
+      .map((o) => o.value);
+    if (types.length > 0 && types.join('\n') === current.join('\n')) return;
+    const selected = this._eventLayerSelect.value;
+
     this._eventLayerSelect.innerHTML = '';
     const placeholder = document.createElement('option');
     placeholder.value = '';
-    placeholder.textContent = types.length === 0 ? '— no event types yet —' : '— select type —';
+    placeholder.textContent = types.length === 0 ? '— no event types —' : '— select type —';
+    placeholder.disabled = true;
+    placeholder.selected = true;
     this._eventLayerSelect.appendChild(placeholder);
     for (const t of types) {
       const opt = document.createElement('option');
@@ -1556,7 +1714,7 @@ export class AppShell {
       opt.textContent = t;
       this._eventLayerSelect.appendChild(opt);
     }
-    // Dropdown is visible whenever the event layers toggle is active.
+    if (types.includes(selected)) this._eventLayerSelect.value = selected;
     this._eventLayerSelect.style.display = this._eventLayerActive ? 'block' : 'none';
   }
 
@@ -1666,7 +1824,7 @@ export class AppShell {
   /** Update the per-agent status display. */
   updateAgentStatuses(statuses: Record<string, 'idle' | 'running' | 'done'>): void {
     for (const [key, el] of this.agentPanelRows) {
-      const s = statuses[key] ?? 'idle';
+      const s = statuses[key] ?? combinedStatus(statuses, `${key}:`);
       if (s === 'running') {
         el.textContent = '● running';
         el.style.color = '#4af';
@@ -1797,10 +1955,13 @@ export class AppShell {
     this._advancedViewContainer.style.display = this._advancedViewOpen ? 'flex' : 'none';
     this._advancedViewBtn.textContent = this._advancedViewOpen ? '▼ Advanced View' : '▶ Advanced View';
     if (this._advancedViewOpen) {
-      // Enlarge log panel for graphs
       this.logPanel.style.minWidth = '360px';
       this.logPanel.style.maxHeight = '700px';
-      this._renderAdvancedGraphs();
+      // Defer chart draw until the panel has laid out (canvas clientWidth is 0 while hidden).
+      requestAnimationFrame(() => {
+        this._renderAdvancedGraphs();
+        this._updateAdvancedLog();
+      });
     } else {
       this.logPanel.style.minWidth = '280px';
       this.logPanel.style.maxHeight = '420px';
@@ -1906,7 +2067,7 @@ export class AppShell {
     ctx.clearRect(0, 0, w, h);
 
     const data = this._tickHistory;
-    if (data.length < 2) {
+    if (data.length < 1) {
       ctx.fillStyle = '#666';
       ctx.font = '10px monospace';
       ctx.fillText('Waiting for tick data…', 10, h / 2);
@@ -1915,7 +2076,7 @@ export class AppShell {
 
     // Find max total for Y-axis scaling
     const maxTotal = Math.max(1, ...data.map(d => d.totalMs));
-    const barW = Math.max(2, (w - 30) / data.length);
+    const barW = Math.max(2, (w - 30) / Math.max(1, data.length));
 
     const agents: Array<{ key: keyof typeof data[0]; color: string; label: string }> = [
       { key: 'biomatterMs', color: '#8b5cf6', label: 'Biomatter' },
@@ -1971,7 +2132,7 @@ export class AppShell {
     ctx.clearRect(0, 0, w, h);
 
     const data = this._tickHistory;
-    if (data.length < 2) {
+    if (data.length < 1) {
       ctx.fillStyle = '#666';
       ctx.font = '10px monospace';
       ctx.fillText('Waiting for tick data…', 10, h / 2);
@@ -1979,7 +2140,7 @@ export class AppShell {
     }
 
     const maxMs = Math.max(1, ...data.map(d => d.totalMs));
-    const stepX = (w - 30) / (data.length - 1);
+    const stepX = data.length > 1 ? (w - 30) / (data.length - 1) : 0;
 
     // Threshold zones
     const thresholds = [
@@ -2195,6 +2356,11 @@ export class AppShell {
     this._llmSetupCb = cb;
   }
 
+  /** Register a callback invoked when the LLM settings panel is opened. */
+  onLlmPanelOpen(cb: () => void): void {
+    this._llmOpenCb = cb;
+  }
+
   /** Programmatically open the LLM settings panel. */
   openLlmPanel(): void {
     if (!this._llmPanelOpen) this._toggleLlmPanel();
@@ -2212,9 +2378,11 @@ export class AppShell {
     this._llmPanelOpen = !this._llmPanelOpen;
     this._llmPanel.style.display = this._llmPanelOpen ? 'flex' : 'none';
     this._llmBtn.style.background = this._llmPanelOpen ? 'rgba(255,255,255,0.15)' : 'none';
+    if (this._llmPanelOpen) this._llmOpenCb?.();
   }
 
   dispose(): void {
+    this._removeDescOutsideHandler();
     this.root.innerHTML = '';
     this.newPlanetCb = null;
     this.logOpenCb = null;
@@ -2236,7 +2404,9 @@ export class AppShell {
     this.abortRequestCb = null;
     this._llmSettingsChangedCb = null;
     this._llmSetupCb = null;
+    this._llmOpenCb = null;
     this._descOpenCb = null;
+    this._descCloseCb = null;
     this._eventLayerChangeCb = null;
   }
 
@@ -2262,6 +2432,16 @@ const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December',
 ];
+
+/** Overall status of an agent reported as sub-phases (e.g. `tectonic:advection`). */
+function combinedStatus(
+  statuses: Record<string, 'idle' | 'running' | 'done'>,
+  prefix: string,
+): 'idle' | 'running' | 'done' {
+  const parts = Object.keys(statuses).filter((k) => k.startsWith(prefix)).map((k) => statuses[k]);
+  if (parts.includes('running')) return 'running';
+  return parts.includes('done') ? 'done' : 'idle';
+}
 
 /** Create a styled div. */
 function el(

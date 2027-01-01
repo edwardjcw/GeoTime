@@ -7,11 +7,90 @@ on:
 permissions:
   contents: read
 
+env:
+  # Runners have no GPU; never probe for one.
+  GEOTIME_COMPUTE: cpu
+
+# Separate jobs, so that a failure in one suite does not hide the results of the others.
 jobs:
-  build-and-test:
-    name: Build and test
+  backend:
+    name: Backend
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      GEOTIME_PERF_LOG_DIR: ${{ github.workspace }}/test-output/perf-logs
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build
+        run: dotnet build backend/GeoTime.Tests/GeoTime.Tests.csproj --configuration Release
+
+      - name: Test
+        run: >
+          dotnet test backend/GeoTime.Tests/GeoTime.Tests.csproj --configuration Release --no-build
+          --logger trx --results-directory test-output --blame-hang --blame-hang-timeout 10m
+
+      - name: Upload test output
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-test-output
+          path: test-output
+
+  frontend:
+    name: Frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        id: install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        # Also report build errors when the typecheck fails.
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run build
+
+      - name: Test
+        # Also report test results when the build fails.
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run test -- --reporter=default --reporter=junit --outputFile.junit=test-output/vitest.xml
+
+      - name: Upload test output
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-test-output
+          path: test-output
+          if-no-files-found: ignore
+
+  e2e:
+    name: E2E
+    # Playwright 1.58 cannot install Chromium on Ubuntu 26.04, which ubuntu-latest now is.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GEOTIME_PERF_LOG_DIR: ${{ github.workspace }}/test-output/perf-logs
 
     steps:
       - name: Checkout
@@ -28,28 +107,28 @@ jobs:
           node-version: 24
           cache: npm
 
-      - name: Restore backend
-        run: |
-          dotnet restore backend/GeoTime.Api/GeoTime.Api.csproj
-          dotnet restore backend/GeoTime.Tests/GeoTime.Tests.csproj
-
-      - name: Build backend API
-        run: dotnet build backend/GeoTime.Api/GeoTime.Api.csproj --configuration Release --no-restore
-
-      - name: Test backend
-        run: dotnet test backend/GeoTime.Tests/GeoTime.Tests.csproj --configuration Release --no-restore
-
-      - name: Install frontend dependencies
+      - name: Install dependencies
         run: npm ci
 
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
 
-      - name: Build frontend
-        run: npm run build
+      # Built here so that Playwright's 2-minute server start limit does not include the build.
+      - name: Build backend API
+        run: dotnet build backend/GeoTime.Api/GeoTime.Api.csproj
 
-      - name: Test frontend
-        run: npm run test
+      - name: Test
+        run: npm run test:e2e -- --reporter=list,html
+        env:
+          PLAYWRIGHT_HTML_OPEN: never
 
-      - name: Test E2E
-        run: npm run test:e2e
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report
+            test-results
+            test-output
+          if-no-files-found: ignore

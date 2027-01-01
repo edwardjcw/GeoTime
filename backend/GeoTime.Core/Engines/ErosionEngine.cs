@@ -3,7 +3,7 @@ using GeoTime.Core.Proc;
 
 namespace GeoTime.Core.Engines;
 
-/// <summary>Fluvial erosion using D∞ flow routing and stream power law.</summary>
+/// <summary>Fluvial erosion using D4 steepest-descent flow routing and stream power law.</summary>
 public sealed class ErosionEngine(int gridSize)
 {
     private const double K_EROSION = 1e-4;
@@ -29,65 +29,94 @@ public sealed class ErosionEngine(int gridSize)
     /// </summary>
     private const float RiverChannelErodeThreshold = 500f;
 
+    // Scratch buffers, reused between ticks.
+    private readonly int[] _downstream = new int[gridSize * gridSize];
+    private readonly float[] _slope = new float[gridSize * gridSize];
+    private readonly float[] _area = new float[gridSize * gridSize];
+    private readonly float[] _sedLoad = new float[gridSize * gridSize];
+    private readonly float[] _deposited = new float[gridSize * gridSize];
+    private readonly bool[] _needsNewLayer = new bool[gridSize * gridSize];
+    private readonly int[] _upstreamLeft = new int[gridSize * gridSize];
+    private readonly int[] _order = new int[gridSize * gridSize]; // every cell after all cells upstream of it
+
     public ErosionResult Tick(double timeMa, double deltaMa, SimulationState state,
         StratigraphyStack strat, Xoshiro256ss rng)
     {
         var cc = gridSize * gridSize;
         var hm = state.HeightMap;
-        var flow = ComputeFlowGraph(hm);
-        var area = ComputeDrainageArea(flow);
+        ComputeFlowGraph(hm);
+        OrderDownstream();
+        ComputeDrainageArea(hm);
 
-        var indices = Enumerable.Range(0, cc).OrderByDescending(i => hm[i]).ToArray();
-        var sedLoad = new float[cc];
+        // ── 1. Cut the land. Cells do not affect each other, so rows run in parallel. ──
+        Parallel.For(0, gridSize, row =>
+        {
+            for (var i = row * gridSize; i < (row + 1) * gridSize; i++)
+            {
+                _sedLoad[i] = 0;
+                _deposited[i] = 0;
+                if (hm[i] < 0) continue; // rivers only cut land
+                // Apply a river-channel erosion boost when the cell lies in a recognised
+                // river channel (high flow accumulation populated by HydroDetectorService).
+                double channelBoost = state.RiverChannelMap[i] >= RiverChannelErodeThreshold
+                    ? RiverChannelErosionBoost : 1.0;
+                var erode = Math.Min(K_EROSION * channelBoost * Math.Pow(_area[i], M_AREA)
+                                               * Math.Pow(_slope[i], N_SLOPE) * deltaMa, MAX_EROSION);
+                if (!(erode > 0.01)) continue;
+                var actual = (float)strat.ErodeTop(i, erode);
+                hm[i] -= actual;
+                _sedLoad[i] = actual;
+            }
+        });
+
+        // ── 2. Carry the sediment downstream, dropping part of it where the slope eases. ──
         double totalEroded = 0, totalDepo = 0;
         var affected = 0;
         var rivers = new List<int>();
-
-        foreach (var i in indices)
+        foreach (var load in _sedLoad)
         {
-            var slope = Math.Max(flow[i].slope, MIN_SLOPE);
-            // Apply a river-channel erosion boost when the cell lies in a recognised
-            // river channel (high flow accumulation populated by HydroDetectorService).
-            double channelBoost = state.RiverChannelMap[i] >= RiverChannelErodeThreshold
-                ? RiverChannelErosionBoost : 1.0;
-            var erode = Math.Min(K_EROSION * channelBoost * Math.Pow(area[i], M_AREA)
-                                           * Math.Pow(slope, N_SLOPE) * deltaMa, MAX_EROSION);
+            totalEroded += load;
+            if (load > 0) affected++;
+        }
+        foreach (var i in _order)
+        {
+            if (_area[i] >= MIN_RIVER_CELLS && hm[i] >= 0) rivers.Add(i);
+            if (_sedLoad[i] <= 0) continue;
 
-            if (erode > 0.01)
+            var ds = _downstream[i];
+            if (ds < 0)
             {
-                var actual = strat.ErodeTop(i, erode);
-                hm[i] -= (float)actual;
-                totalEroded += actual;
-                if (actual > 0) affected++;
-                sedLoad[i] += (float)actual;
+                // Closed depression: fill it, but never above its rim.
+                totalDepo += Drop(i, Math.Min(_sedLoad[i], RimHeight(i, hm) - hm[i]), hm);
+                continue;
             }
+            if (_slope[ds] < _slope[i] * DEPO_SLOPE_THRESHOLD || hm[ds] < 0)
+            {
+                var dropped = Drop(ds, (float)(_sedLoad[i] * DEPOSITION_RATE), hm);
+                _sedLoad[i] -= dropped;
+                totalDepo += dropped;
+            }
+            _sedLoad[ds] += _sedLoad[i];
+        }
 
-            var ds = flow[i].downstream;
-            if (ds >= 0 && sedLoad[i] > 0)
+        // ── 3. Record the deposits as rock. New layers need the RNG, so they go in order. ──
+        Parallel.For(0, gridSize, row =>
+        {
+            for (var i = row * gridSize; i < (row + 1) * gridSize; i++)
+                _needsNewLayer[i] = _deposited[i] > 0
+                    && !SedimentDeposition.TryThicken(strat, i, DepositRock(hm[i]), timeMa, _deposited[i]);
+        });
+        for (var i = 0; i < cc; i++)
+        {
+            if (!_needsNewLayer[i]) continue;
+            strat.PushLayer(i, new StratigraphicLayer
             {
-                var dsSlope = flow[ds].slope;
-                if (dsSlope < slope * DEPO_SLOPE_THRESHOLD || hm[ds] < 0)
-                {
-                    var deposit = sedLoad[i] * DEPOSITION_RATE;
-                    if (deposit > 0.01)
-                    {
-                        hm[ds] += (float)deposit;
-                        totalDepo += deposit;
-                        var underwater = hm[ds] < 0;
-                        strat.PushLayer(ds, new StratigraphicLayer
-                        {
-                            RockType = underwater ? RockType.SED_MUDSTONE : RockType.SED_SANDSTONE,
-                            AgeDeposited = timeMa, Thickness = deposit,
-                            DipAngle = 1 + rng.Next() * 3,
-                            DipDirection = rng.NextFloat(0, 360),
-                            Deformation = DeformationType.UNDEFORMED,
-                        });
-                    }
-                    sedLoad[i] -= (float)(sedLoad[i] * DEPOSITION_RATE);
-                }
-                sedLoad[ds] += sedLoad[i];
-            }
-            if (area[i] >= MIN_RIVER_CELLS) rivers.Add(i);
+                RockType = DepositRock(hm[i]),
+                AgeDeposited = timeMa, Thickness = _deposited[i],
+                DipAngle = 1 + rng.Next() * 3,
+                DipDirection = rng.NextFloat(0, 360),
+                Deformation = DeformationType.UNDEFORMED,
+            });
         }
 
         return new ErosionResult
@@ -97,36 +126,92 @@ public sealed class ErosionEngine(int gridSize)
         };
     }
 
-    private (int downstream, double slope)[] ComputeFlowGraph(float[] hm)
+    private static RockType DepositRock(float height) => height < 0 ? RockType.SED_MUDSTONE : RockType.SED_SANDSTONE;
+
+    private float Drop(int cell, float thickness, float[] hm)
     {
-        var cc = gridSize * gridSize;
-        var flow = new (int downstream, double slope)[cc];
-        for (var i = 0; i < cc; i++)
-        {
-            int row = i / gridSize, col = i % gridSize;
-            double h = hm[i];
-            var bestIdx = -1;
-            var bestSlope = MIN_SLOPE;
-            foreach (var n in BoundaryClassifier.GetNeighborIndices(row, col, gridSize))
-            {
-                var dh = h - hm[n];
-                if (!(dh > bestSlope)) continue;
-                bestSlope = dh; bestIdx = n;
-            }
-            flow[i] = (bestIdx, bestSlope);
-        }
-        return flow;
+        if (!(thickness > 0.01f)) return 0;
+        hm[cell] += thickness;
+        _deposited[cell] += thickness;
+        return thickness;
     }
 
-    private static float[] ComputeDrainageArea((int downstream, double slope)[] flow)
+    /// <summary>
+    /// Lists the cells so that each comes after everything that drains into it. Water only flows to
+    /// lower ground, so there are no cycles, and this gives the same result as sorting by height
+    /// at a fraction of the cost.
+    /// </summary>
+    private void OrderDownstream()
     {
-        var cc = flow.Length;
-        var area = new float[cc];
-        Array.Fill(area, 1f);
-        var sorted = Enumerable.Range(0, cc).OrderByDescending(i => flow[i].slope).ToArray();
-        foreach (var i in sorted)
-            if (flow[i].downstream >= 0) area[flow[i].downstream] += area[i];
-        return area;
+        Array.Clear(_upstreamLeft);
+        foreach (var ds in _downstream)
+            if (ds >= 0) _upstreamLeft[ds]++;
+
+        var count = 0;
+        for (var i = 0; i < _order.Length; i++)
+        {
+            if (_upstreamLeft[i] != 0) continue;
+            // Follow the stream until it needs another tributary first.
+            for (var cell = i; ;)
+            {
+                _order[count++] = cell;
+                _upstreamLeft[cell] = -1; // listed
+                cell = _downstream[cell];
+                if (cell < 0 || --_upstreamLeft[cell] != 0) break;
+            }
+        }
+    }
+
+    private float RimHeight(int cell, float[] hm)
+    {
+        Span<int> neighbors = stackalloc int[4];
+        var count = GridGeometry.Neighbors4(cell, gridSize, neighbors);
+        var rim = float.MaxValue;
+        for (var k = 0; k < count; k++) rim = Math.Min(rim, hm[neighbors[k]]);
+        return rim;
+    }
+
+    private void ComputeFlowGraph(float[] hm)
+    {
+        Parallel.For(0, gridSize, row =>
+        {
+            Span<int> neighbors = stackalloc int[4];
+            for (var i = row * gridSize; i < (row + 1) * gridSize; i++)
+            {
+                double h = hm[i];
+                var bestIdx = -1;
+                var bestSlope = MIN_SLOPE;
+                var count = GridGeometry.Neighbors4(i, gridSize, neighbors);
+                for (var k = 0; k < count; k++)
+                {
+                    var dh = h - hm[neighbors[k]];
+                    if (!(dh > bestSlope)) continue;
+                    bestSlope = dh; bestIdx = neighbors[k];
+                }
+                _downstream[i] = bestIdx;
+                _slope[i] = (float)bestSlope;
+            }
+        });
+    }
+
+    /// <summary>
+    /// Upstream land cells draining through each cell. Each cell is complete before it passes its
+    /// total on.
+    /// </summary>
+    private void ComputeDrainageArea(float[] hm)
+    {
+        Array.Fill(_area, 1f);
+        foreach (var i in _order)
+            if (hm[i] >= 0 && _downstream[i] >= 0) _area[_downstream[i]] += _area[i];
+    }
+
+    /// <summary>Drainage area (in cells) for a height map; exposed for tests.</summary>
+    public float[] ComputeDrainageAreaFor(float[] heightMap)
+    {
+        ComputeFlowGraph(heightMap);
+        OrderDownstream();
+        ComputeDrainageArea(heightMap);
+        return (float[])_area.Clone();
     }
 }
 

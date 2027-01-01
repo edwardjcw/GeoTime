@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using GeoTime.Core.Compute;
 using GeoTime.Core.Models;
@@ -39,6 +40,8 @@ public sealed class SimulationTickStats
     public long FeatureDetectionMs { get; set; }
     public long EventDepositionMs { get; set; }
     public int EventsThisTick { get; set; }
+    /// <summary>Engines that failed this tick, with the reason; empty when all ran.</summary>
+    public List<string> EngineErrors { get; set; } = [];
 }
 
 /// <summary>
@@ -65,6 +68,9 @@ public sealed class SimulationOrchestrator : IDisposable
     /// <summary>Active simulation grid dimension (cells per edge).</summary>
     public int GridSize => _gridSize;
 
+    /// <summary>User-tunable planet configuration (plate-tectonics onset, etc.).</summary>
+    public SimulationPlanetConfig PlanetConfig { get; } = new();
+
     /// <summary>Prevents concurrent AdvanceSimulation calls from corrupting shared state.</summary>
     private readonly SemaphoreSlim _advanceLock = new(1, 1);
 
@@ -86,9 +92,18 @@ public sealed class SimulationOrchestrator : IDisposable
     private readonly FeatureEvolutionTracker _featureEvolution = new();
     private readonly EventDepositionEngine _eventDeposition = new();
 
-    private PlanetGeneratorResult? _planetResult;
     private uint _currentSeed;
     private readonly int _gridSize;
+
+    /// <summary>Climate and vegetation step length (Ma); shorter ticks accumulate until this much is due.</summary>
+    private const double ClimateStepMa = 1.0;
+
+    // Strategy D keeps its coarse climate between ticks. Rebuilding it from the display maps each
+    // time would blur them and restart the engines before they were ever due to run.
+    private SimulationState? _coarseState;
+    private AtmosphereEngine? _coarseAtmosphere;
+    private VegetationEngine? _coarseVegetation;
+    private double _coarsePendingMa;
 
     /// <summary>S6/P1-2: Run feature detection only every N ticks to reduce overhead (~500 ms/run at 512²).</summary>
     private const int FeatureDetectionInterval = 15;
@@ -110,27 +125,42 @@ public sealed class SimulationOrchestrator : IDisposable
     public ComputeInfo GetComputeInfo() => _gpu.Info;
 
     /// <summary>Generate a new planet with the given seed.</summary>
-    public PlanetGeneratorResult GeneratePlanet(uint seed)
+    public PlanetGeneratorResult GeneratePlanet(uint seed, SimulationPlanetConfig? config = null)
+    {
+        // Wait for a running tick: its engines still write to the planet being replaced.
+        _advanceLock.Wait();
+        try { return GeneratePlanetCore(seed, config); }
+        finally { _advanceLock.Release(); }
+    }
+
+    private PlanetGeneratorResult GeneratePlanetCore(uint seed, SimulationPlanetConfig? config)
     {
         _currentSeed = seed;
+        if (config != null)
+        {
+            PlanetConfig.PlateTectonicsOnsetMa = config.PlateTectonicsOnsetMa;
+            PlanetConfig.PlateMobilityRampEndMa = config.PlateMobilityRampEndMa;
+        }
+
         State = new SimulationState(_gridSize);
 
         var gen = new PlanetGenerator(seed);
-        var result = gen.Generate(State);
-        _planetResult = result;
+        var result = gen.Generate(State, PlanetConfig);
 
         EventLog.Clear();
         Snapshots.Clear();
         TickCount = 0;
         _ticksSinceLastDetection = FeatureDetectionInterval - 1; // S6: first increment reaches threshold → detection runs on tick 1
 
-        _tectonic = new TectonicEngine(Bus, EventLog, seed, 0.1, _gpu);
+        _tectonic = new TectonicEngine(Bus, EventLog, seed, 0.1);
+        _tectonic.PlateTectonicsOnsetMa = PlanetConfig.PlateTectonicsOnsetMa;
+        _tectonic.PlateMobilityRampEndMa = PlanetConfig.PlateMobilityRampEndMa;
         _tectonic.Initialize(result.Plates, result.Hotspots, result.Atmosphere, State);
 
-        _surface = new SurfaceEngine(Bus, EventLog, seed, _gridSize, 0.5, _gpu);
+        _surface = new SurfaceEngine(Bus, EventLog, seed, _gridSize, 0.5, EngineGpu);
         _surface.Initialize(State, _tectonic.Stratigraphy);
 
-        _atmosphere = new AtmosphereEngine(Bus, EventLog, seed, _gridSize, 1.0, _gpu);
+        _atmosphere = new AtmosphereEngine(Bus, EventLog, seed, _gridSize, 1.0, EngineGpu);
         _atmosphere.Initialize(State, result.Atmosphere);
 
         _crossSection = new CrossSectionEngine();
@@ -142,22 +172,59 @@ public sealed class SimulationOrchestrator : IDisposable
         _biomatter = new BiomatterEngine(Bus, EventLog, seed, _gridSize, 1.0);
         _biomatter.Initialize(State, result.Atmosphere, _tectonic.Stratigraphy);
 
+        _coarseState = null;
+        _coarsePendingMa = 0;
+        _eventDeposition.LastGlobalSootMa = null;
+
         Clock.SeekTo(SimClock.INITIAL_TIME);
 
         // Detect features after generation so the registry is populated immediately.
         _featureDetector.Detect(State, result.Plates, result.Hotspots,
-            EventLog.GetAll(), seed, 0L);
+            EventLog.GetAll(), seed, 0L, Clock.T);
+
+        // Populate climate / surface / vegetation maps for layer overlays immediately
+        // (without advancing sim time or tick count).
+        BootstrapDerivedMaps();
 
         Bus.Emit("PLANET_GENERATED", new { seed, timeMa = Clock.T });
         return result;
     }
+
+    /// <summary>
+    /// Run one engine-tick of surface, atmosphere, and vegetation processing so
+    /// temperature, precipitation, and biomass maps are non-trivial before the
+    /// first simulation advance.  Does not change <see cref="SimClock.T"/> or
+    /// <see cref="TickCount"/>.
+    /// </summary>
+    private void BootstrapDerivedMaps()
+    {
+        const double dt = 1.0; // matches engine minTick thresholds
+        _surface?.Tick(Clock.T, dt);
+        if (UseCoarseClimate)
+        {
+            RunCoarseClimate(dt, new SimulationTickStats());
+            return;
+        }
+        _atmosphere?.Tick(Clock.T, dt);
+        _vegetation?.Tick(Clock.T, dt);
+    }
+
+    /// <summary>
+    /// The compute service only when a real GPU is behind it. Without one, the engines' own
+    /// multi-threaded loops are far faster than ILGPU emulating a GPU on the CPU. Tectonics and
+    /// the coarse climate never use it: copying their maps to a GPU and back takes longer than
+    /// the arithmetic (about 15 ms against 1 ms for isostasy at 512×512).
+    /// </summary>
+    private GpuComputeService? EngineGpu => _gpu.IsGpuActive ? _gpu : null;
+
+    private bool UseCoarseClimate => AdaptiveResolutionEnabled && _gridSize == GridConstants.GRID_SIZE;
 
     /// <summary>Advance the simulation by deltaMa million years.</summary>
     /// <param name="deltaMa">Simulation time step in millions of years.</param>
     /// <param name="onProgress">Optional callback invoked at each engine phase with the phase name.</param>
     public void AdvanceSimulation(double deltaMa, Action<string>? onProgress = null)
     {
-        if (_tectonic == null || deltaMa <= 0) return;
+        if (!(deltaMa > 0) || !double.IsFinite(deltaMa)) return;
 
         // Prevent concurrent advance calls from corrupting simulation state.
         if (!_advanceLock.Wait(0))
@@ -168,6 +235,7 @@ public sealed class SimulationOrchestrator : IDisposable
         }
         try
         {
+            if (_tectonic == null) return;
             LastAdvanceSkipped = false;
             AdvanceSimulationCore(deltaMa, onProgress);
         }
@@ -176,6 +244,11 @@ public sealed class SimulationOrchestrator : IDisposable
             _advanceLock.Release();
         }
     }
+
+    /// <summary>Advance the simulation asynchronously, with sub-phase progress callbacks.</summary>
+    public Task AdvanceSimulationAsync(double deltaMa, Func<string, Task>? onProgress = null)
+        => Task.Run(() => AdvanceSimulation(deltaMa,
+            onProgress == null ? null : phase => onProgress(phase).GetAwaiter().GetResult()));
 
     private void AdvanceSimulationCore(double deltaMa, Action<string>? onProgress)
     {
@@ -186,310 +259,188 @@ public sealed class SimulationOrchestrator : IDisposable
             TimeMa = Clock.T + deltaMa,
             DeltaMa = deltaMa,
             GridSize = _gridSize,
-            AdaptiveResolutionUsed = AdaptiveResolutionEnabled && _gridSize == GridConstants.GRID_SIZE,
+            AdaptiveResolutionUsed = UseCoarseClimate,
         };
 
-        // Capture current log length so we can identify events added this tick.
-        var logLengthBefore = EventLog.Length;
+        // Marks where this tick's events start; stays valid once the log begins evicting.
+        var firstEvent = EventLog.Sequence;
 
         Clock.T += deltaMa;
         TickCount++;
 
-        // Tectonic must run first (it updates boundaries, heights, plate map)
+        // Tectonic must run first (it updates boundaries, heights, plate map).
+        // BF-2: when time first crosses PlateTectonicsOnsetMa, TectonicEngine applies a
+        // one-time plate-coupled crust transition before advection.
         onProgress?.Invoke("tectonic");
         sw.Restart();
-        _tectonic!.Tick(Clock.T, deltaMa);
-        stats.TectonicMs = sw.ElapsedMilliseconds;
+        _tectonic!.Tick(Clock.T, deltaMa, onProgress);
+        stats.TectonicMs = stats.TectonicTotalMs = sw.ElapsedMilliseconds;
+        var phases = _tectonic.LastPhaseTimings;
+        stats.TectonicAdvectionMs = (long)phases.AdvectionMs;
+        stats.TectonicCollisionMs = (long)phases.CollisionMs;
+        stats.TectonicBoundaryMs  = (long)phases.BoundaryMs;
+        stats.TectonicDynamicsMs  = (long)phases.DynamicsMs;
+        stats.TectonicVolcanismMs = (long)phases.VolcanismMs;
 
-        // ── Strategy D: Adaptive Resolution ──────────────────────────────────
-        // When AdaptiveResolutionEnabled, downsample temperature, precipitation, and
-        // biomass maps to 128×128 before running the atmosphere and vegetation engines,
-        // then upsample results back to 512×512.  The surface and tectonic engines
-        // always operate at full resolution.
-        if (AdaptiveResolutionEnabled && _gridSize == GridConstants.GRID_SIZE)
-        {
-            ApplyAdaptiveResolution(deltaMa, onProgress, stats);
-        }
-        else
-        {
-            // Full-resolution path (used when gridSize != 512, e.g., in unit tests)
-            RunFullResolutionEngines(deltaMa, onProgress, stats);
-        }
+        RunSurfaceAndClimate(deltaMa, onProgress, stats);
 
         // Biomatter runs after Surface to avoid concurrent modification of StratigraphyStack.
         onProgress?.Invoke("biomatter");
-        sw.Restart();
-        _biomatter?.Tick(Clock.T, deltaMa);
-        stats.BiomatterMs = sw.ElapsedMilliseconds;
+        stats.BiomatterMs = RunEngine("biomatter", stats, () => _biomatter?.Tick(Clock.T, deltaMa));
 
         // S6: Run feature detection only every FeatureDetectionInterval ticks
         // to reduce per-tick overhead.  Always run on the first tick (counter starts
-        // at 0 after GeneratePlanet) so the registry is populated immediately.
+        // one short after GeneratePlanet) so the registry is populated immediately.
         _ticksSinceLastDetection++;
-        if (_tectonic != null && _ticksSinceLastDetection >= FeatureDetectionInterval)
+        if (_ticksSinceLastDetection >= FeatureDetectionInterval)
         {
             _ticksSinceLastDetection = 0;
             stats.FeatureDetectionRan = true;
-            sw.Restart();
-            var plates   = _tectonic.GetPlates();
-            var hotspots = _tectonic.GetHotspots();
-            var prevRegistry = State.FeatureRegistry;
-            _featureDetector.Detect(State, plates, hotspots,
-                EventLog.GetAll(), _currentSeed, State.FeatureRegistry.LastUpdatedTick + 1);
-            // Phase L4: carry forward history and detect change events.
-            _featureEvolution.Track(State, prevRegistry, State.FeatureRegistry,
-                State.FeatureRegistry.LastUpdatedTick);
-            stats.FeatureDetectionMs = sw.ElapsedMilliseconds;
+            stats.FeatureDetectionMs = RunEngine("features", stats, () =>
+            {
+                var prevRegistry = State.FeatureRegistry;
+                _featureDetector.Detect(State, _tectonic.GetPlates(), _tectonic.GetHotspots(),
+                    EventLog.GetAll(), _currentSeed, prevRegistry.LastUpdatedTick + 1, Clock.T);
+                // Phase L4: carry forward history and detect change events.
+                _featureEvolution.Track(State, prevRegistry, State.FeatureRegistry,
+                    State.FeatureRegistry.LastUpdatedTick);
+            });
         }
 
         // Phase D1: deposit event-horizon layers for events raised this tick.
-        if (_tectonic != null)
-        {
-            var tickEvents = EventLog.GetAll()
-                .Skip(logLengthBefore)
-                .ToList();
-            stats.EventsThisTick = tickEvents.Count;
-            if (tickEvents.Count > 0)
-            {
-                sw.Restart();
-                _eventDeposition.Deposit(State, _tectonic.Stratigraphy, tickEvents, Clock.T);
-                stats.EventDepositionMs = sw.ElapsedMilliseconds;
-            }
-        }
+        var tickEvents = EventLog.GetSince(firstEvent);
+        stats.EventsThisTick = tickEvents.Count;
+        if (tickEvents.Count > 0)
+            stats.EventDepositionMs = RunEngine("deposition", stats,
+                () => _eventDeposition.Deposit(State, _tectonic.Stratigraphy, tickEvents, Clock.T));
 
-        stats.TotalMs = total.ElapsedMilliseconds;
+        stats.TotalMs = Math.Max(1, (long)Math.Ceiling(total.Elapsed.TotalMilliseconds));
         stats.IsGpuActive = _gpu.IsGpuActive;
         LastTickStats = stats;
 
         // Log per-tick timing so the event log helps diagnose slow ticks.
-        if (stats.TotalMs > 0)
+        var compute = stats.IsGpuActive ? "GPU" : "CPU";
+        EventLog.Record(new GeoLogEntry
         {
-            var compute = stats.IsGpuActive ? "GPU" : "CPU";
-            EventLog.Record(new GeoLogEntry
-            {
-                TimeMa = Clock.T,
-                Type = "TICK_STATS",
-                Description = $"[{compute}] Total={stats.TotalMs}ms | Tectonic={stats.TectonicMs}ms | Surface={stats.SurfaceMs}ms | Atmo={stats.AtmosphereMs}ms | Veg={stats.VegetationMs}ms | Bio={stats.BiomatterMs}ms",
-            });
-        }
+            TimeMa = Clock.T,
+            Type = "TICK_STATS",
+            Description = $"[{compute}] Total={stats.TotalMs}ms | Tectonic={stats.TectonicMs}ms | Surface={stats.SurfaceMs}ms | Atmo={stats.AtmosphereMs}ms | Veg={stats.VegetationMs}ms | Bio={stats.BiomatterMs}ms",
+        });
 
         onProgress?.Invoke("complete");
     }
 
-    /// <summary>Advance the simulation asynchronously, with sub-phase progress callbacks.</summary>
-    public async Task AdvanceSimulationAsync(double deltaMa, Func<string, Task>? onProgress = null)
+    /// <summary>
+    /// Run one engine and return its time in ms. A failure is logged and kept in the tick's stats
+    /// rather than abandoning a tick whose clock and plates have already moved.
+    /// </summary>
+    private long RunEngine(string name, SimulationTickStats stats, Action tick)
     {
-        if (_tectonic == null || deltaMa <= 0) return;
-
-        if (!_advanceLock.Wait(0))
-        {
-            LastAdvanceSkipped = true;
-            System.Diagnostics.Debug.WriteLine("[SimulationOrchestrator] Concurrent advance skipped — previous tick still running.");
-            return;
-        }
+        var sw = Stopwatch.StartNew();
         try
         {
-            LastAdvanceSkipped = false;
-            await AdvanceSimulationCoreAsync(deltaMa, onProgress);
+            tick();
         }
-        finally
+        catch (Exception ex)
         {
-            _advanceLock.Release();
-        }
-    }
-
-    private async Task AdvanceSimulationCoreAsync(double deltaMa, Func<string, Task>? onProgress)
-    {
-        var total = Stopwatch.StartNew();
-        var sw    = new Stopwatch();
-        var stats = new SimulationTickStats
-        {
-            TimeMa = Clock.T + deltaMa,
-            DeltaMa = deltaMa,
-            GridSize = _gridSize,
-            AdaptiveResolutionUsed = AdaptiveResolutionEnabled && _gridSize == GridConstants.GRID_SIZE,
-        };
-
-        var logLengthBefore = EventLog.Length;
-
-        Clock.T += deltaMa;
-        TickCount++;
-
-        // Tectonic with sub-phase timing
-        if (onProgress != null) await onProgress("tectonic");
-        sw.Restart();
-
-        var tecSw = Stopwatch.StartNew();
-        await _tectonic!.TickAsync(Clock.T, deltaMa, async subPhase =>
-        {
-            // Record sub-phase timing
-            var elapsed = tecSw.ElapsedMilliseconds;
-            switch (subPhase)
-            {
-                case "tectonic:advection":  stats.TectonicAdvectionMs = elapsed; break;
-                case "tectonic:collision":  stats.TectonicCollisionMs = elapsed; break;
-                case "tectonic:boundaries": stats.TectonicBoundaryMs  = elapsed; break;
-                case "tectonic:dynamics":   stats.TectonicDynamicsMs  = elapsed; break;
-                case "tectonic:volcanism":  stats.TectonicVolcanismMs = elapsed; break;
-            }
-            tecSw.Restart();
-            if (onProgress != null) await onProgress(subPhase);
-        });
-        stats.TectonicMs = sw.ElapsedMilliseconds;
-        stats.TectonicTotalMs = stats.TectonicMs;
-
-        // Use the same AdaptiveResolution / FullResolution logic
-        if (AdaptiveResolutionEnabled && _gridSize == GridConstants.GRID_SIZE)
-        {
-            ApplyAdaptiveResolution(deltaMa, phase => { onProgress?.Invoke(phase).GetAwaiter().GetResult(); }, stats);
-        }
-        else
-        {
-            RunFullResolutionEngines(deltaMa, phase => { onProgress?.Invoke(phase).GetAwaiter().GetResult(); }, stats);
-        }
-
-        if (onProgress != null) await onProgress("biomatter");
-        sw.Restart();
-        _biomatter?.Tick(Clock.T, deltaMa);
-        stats.BiomatterMs = sw.ElapsedMilliseconds;
-
-        // S6: Feature detection throttling (same logic as sync path).
-        // The counter is shared between sync and async paths; only one runs per tick.
-        _ticksSinceLastDetection++;
-        if (_tectonic != null && _ticksSinceLastDetection >= FeatureDetectionInterval)
-        {
-            _ticksSinceLastDetection = 0;
-            stats.FeatureDetectionRan = true;
-            sw.Restart();
-            var plates   = _tectonic.GetPlates();
-            var hotspots = _tectonic.GetHotspots();
-            var prevRegistry = State.FeatureRegistry;
-            _featureDetector.Detect(State, plates, hotspots,
-                EventLog.GetAll(), _currentSeed, State.FeatureRegistry.LastUpdatedTick + 1);
-            _featureEvolution.Track(State, prevRegistry, State.FeatureRegistry,
-                State.FeatureRegistry.LastUpdatedTick);
-            stats.FeatureDetectionMs = sw.ElapsedMilliseconds;
-        }
-
-        if (_tectonic != null)
-        {
-            var tickEvents = EventLog.GetAll()
-                .Skip(logLengthBefore)
-                .ToList();
-            stats.EventsThisTick = tickEvents.Count;
-            if (tickEvents.Count > 0)
-            {
-                sw.Restart();
-                _eventDeposition.Deposit(State, _tectonic.Stratigraphy, tickEvents, Clock.T);
-                stats.EventDepositionMs = sw.ElapsedMilliseconds;
-            }
-        }
-
-        stats.TotalMs = total.ElapsedMilliseconds;
-        stats.IsGpuActive = _gpu.IsGpuActive;
-        LastTickStats = stats;
-
-        if (stats.TotalMs > 0)
-        {
-            var compute = stats.IsGpuActive ? "GPU" : "CPU";
+            lock (stats.EngineErrors) stats.EngineErrors.Add($"{name}: {ex.Message}");
             EventLog.Record(new GeoLogEntry
             {
                 TimeMa = Clock.T,
-                Type = "TICK_STATS",
-                Description = $"[{compute}] Total={stats.TotalMs}ms | Tectonic={stats.TectonicMs}ms | Surface={stats.SurfaceMs}ms | Atmo={stats.AtmosphereMs}ms | Veg={stats.VegetationMs}ms | Bio={stats.BiomatterMs}ms",
+                Type = "ENGINE_ERROR",
+                Description = $"{name} failed: {ex}",
             });
         }
-
-        if (onProgress != null) await onProgress("complete");
+        return sw.ElapsedMilliseconds;
     }
 
-    private void RunFullResolutionEngines(double deltaMa, Action<string>? onProgress, SimulationTickStats stats)
+    /// <summary>
+    /// Surface, atmosphere and vegetation read each other's maps (erosion needs rain, climate needs
+    /// terrain), so they run in turn: the same planet then always has the same history. Each one
+    /// is multi-threaded inside.
+    /// </summary>
+    private void RunSurfaceAndClimate(double deltaMa, Action<string>? onProgress, SimulationTickStats stats)
     {
-        // Surface, Atmosphere, and Vegetation can run in parallel since they
-        // read from state written by tectonic but write to independent fields.
         onProgress?.Invoke("surface");
-
-        long surfaceMs = 0, atmoMs = 0, vegMs = 0;
-        var tasks = new List<Task>();
-        if (_surface != null)
-            tasks.Add(Task.Run(() => { var t = Stopwatch.StartNew(); _surface.Tick(Clock.T, deltaMa); Interlocked.Exchange(ref surfaceMs, t.ElapsedMilliseconds); }));
-        if (_atmosphere != null)
-            tasks.Add(Task.Run(() => { var t = Stopwatch.StartNew(); _atmosphere.Tick(Clock.T, deltaMa); Interlocked.Exchange(ref atmoMs, t.ElapsedMilliseconds); }));
-        if (_vegetation != null)
-            tasks.Add(Task.Run(() => { var t = Stopwatch.StartNew(); _vegetation.Tick(Clock.T, deltaMa); Interlocked.Exchange(ref vegMs, t.ElapsedMilliseconds); }));
-
-        if (tasks.Count > 0)
+        stats.SurfaceMs = RunEngine("surface", stats, () => _surface?.Tick(Clock.T, deltaMa));
+        if (UseCoarseClimate)
         {
-            try { Task.WhenAll(tasks).GetAwaiter().GetResult(); }
-            catch (AggregateException ex)
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"Parallel engine tick error: {ex.Flatten().InnerExceptions.Count} engine(s) failed");
-            }
+            RunCoarseClimate(deltaMa, stats);
+            return;
         }
-
-        stats.SurfaceMs    = surfaceMs;
-        stats.AtmosphereMs = atmoMs;
-        stats.VegetationMs = vegMs;
+        stats.AtmosphereMs = RunEngine("atmosphere", stats, () => _atmosphere?.Tick(Clock.T, deltaMa));
+        stats.VegetationMs = RunEngine("vegetation", stats, () => _vegetation?.Tick(Clock.T, deltaMa));
     }
 
-    private void ApplyAdaptiveResolution(double deltaMa, Action<string>? onProgress, SimulationTickStats stats)
+    /// <summary>
+    /// Strategy D: atmosphere and vegetation on a 128×128 grid. The coarse maps are the
+    /// authoritative climate; the full-size ones are redrawn from them after each climate step.
+    /// </summary>
+    private void RunCoarseClimate(double deltaMa, SimulationTickStats stats)
     {
-        const int CoarseSize = GridConstants.COARSE_GRID_SIZE;
-        var fullSize = _gridSize; // 512
+        _coarsePendingMa += deltaMa;
+        if (_coarsePendingMa < ClimateStepMa) return;
+        var due = _coarsePendingMa;
+        _coarsePendingMa = 0;
 
-        // Downsample inputs to coarse grid
-        var downsampleSw = Stopwatch.StartNew();
-        var coarseTemp    = AdaptiveResolutionService.Downsample(State.TemperatureMap,   fullSize, CoarseSize);
-        var coarsePrecip  = AdaptiveResolutionService.Downsample(State.PrecipitationMap, fullSize, CoarseSize);
-        var coarseBiomass = AdaptiveResolutionService.Downsample(State.BiomassMap,       fullSize, CoarseSize);
+        const int Coarse = GridConstants.COARSE_GRID_SIZE;
+        var full = _gridSize;
+        var sw = Stopwatch.StartNew();
+        if (_coarseState == null) CreateCoarseClimate();
+        var cs = _coarseState!;
 
-        // Build a lightweight coarse SimulationState (shares height with full-res via downsampled copy)
-        var coarseState = new SimulationState(CoarseSize);
-        Array.Copy(coarseTemp,    coarseState.TemperatureMap,   CoarseSize * CoarseSize);
-        Array.Copy(coarsePrecip,  coarseState.PrecipitationMap, CoarseSize * CoarseSize);
-        Array.Copy(coarseBiomass, coarseState.BiomassMap,       CoarseSize * CoarseSize);
-        // Downsample height for lapse-rate calculations in the climate engine
-        var coarseHeight = AdaptiveResolutionService.Downsample(State.HeightMap, fullSize, CoarseSize);
-        Array.Copy(coarseHeight, coarseState.HeightMap, CoarseSize * CoarseSize);
-        Array.Fill(coarseState.DirtyMask, true);
-        stats.AdaptiveDownsampleMs = downsampleSw.ElapsedMilliseconds;
+        // Terrain and soil come from the full-size engines.
+        CopyInto(AdaptiveResolutionService.Downsample(State.HeightMap, full, Coarse), cs.HeightMap);
+        CopyInto(AdaptiveResolutionService.Downsample(State.SoilDepthMap, full, Coarse), cs.SoilDepthMap);
+        AdaptiveResolutionService.DownsampleNearestInto(State.SoilTypeMap, full, cs.SoilTypeMap, Coarse);
+        Array.Fill(cs.DirtyMask, true);
+        stats.AdaptiveDownsampleMs = sw.ElapsedMilliseconds;
 
-        // Build coarse engines that share the GPU service
-        var coarseAtmo = new AtmosphereEngine(Bus, EventLog, _currentSeed, CoarseSize, 1.0, _gpu);
-        var coarseVeg  = new VegetationEngine(Bus, EventLog, _currentSeed, CoarseSize, 1.0);
-        coarseAtmo.Initialize(coarseState, _tectonic!.GetAtmosphere()!);
-        coarseVeg.Initialize(coarseState);
+        stats.AtmosphereMs = RunEngine("atmosphere", stats, () => _coarseAtmosphere!.Tick(Clock.T, due));
+        stats.VegetationMs = RunEngine("vegetation", stats, () => _coarseVegetation!.Tick(Clock.T, due));
 
-        // Surface runs at full resolution; atmosphere and vegetation run on coarse grid.
-        onProgress?.Invoke("surface");
-        long surfaceMs = 0, atmoMs = 0, vegMs = 0;
-        var tasks = new List<Task>();
-        if (_surface != null)
-            tasks.Add(Task.Run(() => { var t = Stopwatch.StartNew(); _surface.Tick(Clock.T, deltaMa); Interlocked.Exchange(ref surfaceMs, t.ElapsedMilliseconds); }));
-        tasks.Add(Task.Run(() => { var t = Stopwatch.StartNew(); coarseAtmo.Tick(Clock.T, deltaMa); Interlocked.Exchange(ref atmoMs, t.ElapsedMilliseconds); }));
-        tasks.Add(Task.Run(() => { var t = Stopwatch.StartNew(); coarseVeg.Tick(Clock.T, deltaMa); Interlocked.Exchange(ref vegMs, t.ElapsedMilliseconds); }));
-
-        try { Task.WhenAll(tasks).GetAwaiter().GetResult(); }
-        catch (AggregateException ex)
-        {
-            System.Diagnostics.Debug.WriteLine(
-                $"Adaptive parallel tick error: {ex.Flatten().InnerExceptions.Count} engine(s) failed");
-        }
-
-        stats.SurfaceMs    = surfaceMs;
-        stats.AtmosphereMs = atmoMs;
-        stats.VegetationMs = vegMs;
-
-        // Upsample coarse results back to full resolution
-        var upsampleSw = Stopwatch.StartNew();
-        AdaptiveResolutionService.UpsampleInto(coarseState.TemperatureMap,   CoarseSize, State.TemperatureMap,   fullSize);
-        AdaptiveResolutionService.UpsampleInto(coarseState.PrecipitationMap, CoarseSize, State.PrecipitationMap, fullSize);
-        AdaptiveResolutionService.UpsampleInto(coarseState.BiomassMap,       CoarseSize, State.BiomassMap,       fullSize);
-        stats.AdaptiveUpsampleMs = upsampleSw.ElapsedMilliseconds;
-        AdaptiveResolutionService.UpsampleInto(coarseState.WindUMap,         CoarseSize, State.WindUMap,         fullSize);
-        AdaptiveResolutionService.UpsampleInto(coarseState.WindVMap,         CoarseSize, State.WindVMap,         fullSize);
+        sw.Restart();
+        AdaptiveResolutionService.UpsampleInto(cs.PrecipitationMap, Coarse, State.PrecipitationMap, full);
+        AdaptiveResolutionService.UpsampleInto(cs.BiomassMap,       Coarse, State.BiomassMap,       full);
+        AdaptiveResolutionService.UpsampleInto(cs.WindUMap,         Coarse, State.WindUMap,         full);
+        AdaptiveResolutionService.UpsampleInto(cs.WindVMap,         Coarse, State.WindVMap,         full);
+        AdaptiveResolutionService.UpsampleInto(cs.CloudCoverMap,    Coarse, State.CloudCoverMap,    full);
+        AdaptiveResolutionService.UpsampleNearestInto(cs.CloudTypeMap, Coarse, State.CloudTypeMap,  full);
+        UpsampleTemperature(cs, Coarse, full);
+        stats.AdaptiveUpsampleMs = sw.ElapsedMilliseconds;
     }
+
+    private void CreateCoarseClimate()
+    {
+        const int Coarse = GridConstants.COARSE_GRID_SIZE;
+        var cs = new SimulationState(Coarse);
+        CopyInto(AdaptiveResolutionService.Downsample(State.TemperatureMap,   _gridSize, Coarse), cs.TemperatureMap);
+        CopyInto(AdaptiveResolutionService.Downsample(State.PrecipitationMap, _gridSize, Coarse), cs.PrecipitationMap);
+        CopyInto(AdaptiveResolutionService.Downsample(State.BiomassMap,       _gridSize, Coarse), cs.BiomassMap);
+        _coarseState = cs;
+        _coarseAtmosphere = new AtmosphereEngine(Bus, EventLog, _currentSeed, Coarse, ClimateStepMa);
+        _coarseVegetation = new VegetationEngine(Bus, EventLog, _currentSeed, Coarse, ClimateStepMa);
+        _coarseAtmosphere.Initialize(cs, _tectonic!.GetAtmosphere());
+        _coarseVegetation.Initialize(cs);
+    }
+
+    /// <summary>
+    /// Upsample temperature, then correct each cell for how far its height differs from the
+    /// smoothed coarse terrain, so mountains and coasts stay sharp.
+    /// </summary>
+    private void UpsampleTemperature(SimulationState coarse, int coarseSize, int fullSize)
+    {
+        const float LapseRatePerM = 6.5f / 1000f;
+        var land = Array.ConvertAll(coarse.HeightMap, h => Math.Max(0f, h));
+        var smoothHeight = AdaptiveResolutionService.Upsample(land, coarseSize, fullSize);
+        var temperature = AdaptiveResolutionService.Upsample(coarse.TemperatureMap, coarseSize, fullSize);
+        var height = State.HeightMap;
+        var target = State.TemperatureMap;
+        Parallel.For(0, target.Length, i =>
+            target[i] = temperature[i] - (Math.Max(0f, height[i]) - smoothHeight[i]) * LapseRatePerM);
+    }
+
+    private static void CopyInto(float[] src, float[] dest) => Array.Copy(src, dest, src.Length);
 
     /// <summary>Build a cross-section profile along the given path.</summary>
     public CrossSectionProfile? GetCrossSection(List<LatLon> pathPoints)
@@ -497,6 +448,12 @@ public sealed class SimulationOrchestrator : IDisposable
 
     /// <summary>Get current simulation time.</summary>
     public double GetCurrentTime() => Clock.T;
+
+    /// <summary>Plate-tectonics onset time (Ma). Lateral advection begins at/after this time.</summary>
+    public double GetPlateTectonicsOnsetMa() => PlanetConfig.PlateTectonicsOnsetMa;
+
+    /// <summary>Whether lateral plate motion is active at the current simulation time.</summary>
+    public bool IsPlateTectonicsActive() => PlanetConfig.IsPlateTectonicsActive(Clock.T);
 
     /// <summary>Get the current seed.</summary>
     public uint GetCurrentSeed() => _currentSeed;
@@ -528,6 +485,16 @@ public sealed class SimulationOrchestrator : IDisposable
             if (layers.Count > 0)
                 result[i] = new StratigraphicColumn { Layers = [..layers] };
         }
+        return result;
+    }
+
+    /// <summary>Total thickness (m) per cell of the layers one kind of event left behind.</summary>
+    public float[] GetEventLayerThickness(LayerEventType eventType)
+    {
+        var result = new float[State.CellCount];
+        if (_tectonic is { } tectonic)
+            Parallel.For(0, result.Length, i =>
+                result[i] = (float)tectonic.Stratigraphy.GetEventThickness(i, eventType));
         return result;
     }
 
@@ -581,8 +548,7 @@ public sealed class SimulationOrchestrator : IDisposable
         var   nearestMarginType = BoundaryType.NONE;
         if (_tectonic != null)
         {
-            var plates = _tectonic.GetPlates().ToList();
-            var boundaries = BoundaryClassifier.Classify(State.PlateMap, plates, State.GridSize);
+            var boundaries = _tectonic.GetBoundaries();
             int row = cellIndex / State.GridSize;
             int col = cellIndex % State.GridSize;
             double cellLat = 90.0 - (row + 0.5) * 180.0 / State.GridSize;
@@ -632,7 +598,7 @@ public sealed class SimulationOrchestrator : IDisposable
             Height = State.HeightMap[cellIndex],
             CrustThickness = State.CrustThicknessMap[cellIndex],
             RockType = (RockType)State.RockTypeMap[cellIndex],
-            RockAge = State.RockAgeMap[cellIndex],
+            RockAge = Math.Max(0f, (float)(Clock.T - State.RockAgeMap[cellIndex])),
             PlateId = State.PlateMap[cellIndex],
             SoilType = (SoilOrder)State.SoilTypeMap[cellIndex],
             SoilDepth = State.SoilDepthMap[cellIndex],
@@ -654,136 +620,186 @@ public sealed class SimulationOrchestrator : IDisposable
         };
     }
 
+    // ── Snapshots ───────────────────────────────────────────────────────────────
+
+    /// <summary>Version tag of the snapshot layout ("GTS2").</summary>
+    private const int SnapshotMagic = 0x32535447;
+
+    private static readonly JsonSerializerOptions SnapshotJson = new()
+    {
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.AllowNamedFloatingPointLiterals,
+    };
+
+    /// <summary>Non-map state saved with a snapshot.</summary>
+    private sealed record SnapshotMeta(
+        uint Seed, int TickCount, int TicksSinceDetection, double OnsetMa, double RampEndMa,
+        TectonicEngine.TickState Tectonic, double? LastGlobalSootMa,
+        FeatureRegistry Features, List<GeoLogEntry> Events,
+        double CoarsePendingMa, bool HasCoarse);
+
+    private static float[][] FloatMaps(SimulationState s) =>
+    [
+        s.HeightMap, s.CrustThicknessMap, s.RockAgeMap, s.SoilDepthMap, s.TemperatureMap, s.PrecipitationMap,
+        s.WindUMap, s.WindVMap, s.CloudCoverMap, s.BiomassMap, s.BiomatterMap, s.OrganicCarbonMap, s.RiverChannelMap,
+    ];
+
+    private static byte[][] ByteMaps(SimulationState s) => [s.RockTypeMap, s.SoilTypeMap, s.CloudTypeMap, s.SutureMap];
+
+    private static ushort[][] UshortMaps(SimulationState s) => [s.PlateMap, s.TerraneMap];
+
     /// <summary>
-    /// Serialize the current simulation state arrays into a single byte array
-    /// for snapshot storage. Includes the current clock time.
+    /// Serialize everything needed to continue from this moment: maps, rock columns, plates and
+    /// engine state, atmosphere, features and the event log. Waits for a running tick to finish.
     /// </summary>
     public byte[] SerializeState()
     {
-        var cellCount = State.CellCount;
-        // Layout: [8 bytes timeMa] + float arrays (HeightMap, CrustThickness, RockAge,
-        //   SoilDepth, Temperature, Precipitation, WindU, WindV, CloudCover, Biomass,
-        //   BiomatterMap, OrganicCarbonMap)
-        //   + byte arrays (RockType, SoilType, CloudType)
-        //   + ushort array (PlateMap)
-        const int floatArrays = 12; // HeightMap, CrustThickness, RockAge, SoilDepth, Temperature, Precipitation, WindU, WindV, CloudCover, Biomass, BiomatterMap, OrganicCarbonMap
-        const int byteArrays = 3;   // RockType, SoilType, CloudType
-        const int ushortArrays = 1; // PlateMap
-        var totalSize = 8 + floatArrays * cellCount * 4 + byteArrays * cellCount + ushortArrays * cellCount * 2;
-
-        var data = new byte[totalSize];
-        var offset = 0;
-
-        // Time
-        BitConverter.TryWriteBytes(data.AsSpan(offset), Clock.T);
-        offset += 8;
-
-        // Float arrays
-        WriteFloatArray(data, ref offset, State.HeightMap);
-        WriteFloatArray(data, ref offset, State.CrustThicknessMap);
-        WriteFloatArray(data, ref offset, State.RockAgeMap);
-        WriteFloatArray(data, ref offset, State.SoilDepthMap);
-        WriteFloatArray(data, ref offset, State.TemperatureMap);
-        WriteFloatArray(data, ref offset, State.PrecipitationMap);
-        WriteFloatArray(data, ref offset, State.WindUMap);
-        WriteFloatArray(data, ref offset, State.WindVMap);
-        WriteFloatArray(data, ref offset, State.CloudCoverMap);
-        WriteFloatArray(data, ref offset, State.BiomassMap);
-        WriteFloatArray(data, ref offset, State.BiomatterMap);
-        WriteFloatArray(data, ref offset, State.OrganicCarbonMap);
-
-        // Byte arrays
-        Buffer.BlockCopy(State.RockTypeMap, 0, data, offset, cellCount);
-        offset += cellCount;
-        Buffer.BlockCopy(State.SoilTypeMap, 0, data, offset, cellCount);
-        offset += cellCount;
-        Buffer.BlockCopy(State.CloudTypeMap, 0, data, offset, cellCount);
-        offset += cellCount;
-
-        // Ushort array (PlateMap)
-        Buffer.BlockCopy(State.PlateMap, 0, data, offset, cellCount * 2);
-
-        // ── Phase L6: append FeatureRegistry as JSON after the binary block ──
-        // Layout: [existing binary][4 bytes: JSON length][JSON bytes]
-        var jsonBytes = JsonSerializer.SerializeToUtf8Bytes(State.FeatureRegistry);
-        var finalData = new byte[data.Length + 4 + jsonBytes.Length];
-        Buffer.BlockCopy(data, 0, finalData, 0, data.Length);
-        BitConverter.TryWriteBytes(finalData.AsSpan(data.Length), jsonBytes.Length);
-        Buffer.BlockCopy(jsonBytes, 0, finalData, data.Length + 4, jsonBytes.Length);
-
-        return finalData;
-    }
-
-    /// <summary>
-    /// Deserialize state arrays from a byte buffer, restoring the simulation state.
-    /// </summary>
-    public void DeserializeState(byte[] data)
-    {
-        var cellCount = State.CellCount;
-        var offset = 0;
-
-        // Time
-        Clock.T = BitConverter.ToDouble(data, offset);
-        offset += 8;
-
-        // Float arrays
-        ReadFloatArray(data, ref offset, State.HeightMap);
-        ReadFloatArray(data, ref offset, State.CrustThicknessMap);
-        ReadFloatArray(data, ref offset, State.RockAgeMap);
-        ReadFloatArray(data, ref offset, State.SoilDepthMap);
-        ReadFloatArray(data, ref offset, State.TemperatureMap);
-        ReadFloatArray(data, ref offset, State.PrecipitationMap);
-        ReadFloatArray(data, ref offset, State.WindUMap);
-        ReadFloatArray(data, ref offset, State.WindVMap);
-        ReadFloatArray(data, ref offset, State.CloudCoverMap);
-        ReadFloatArray(data, ref offset, State.BiomassMap);
-        ReadFloatArray(data, ref offset, State.BiomatterMap);
-        ReadFloatArray(data, ref offset, State.OrganicCarbonMap);
-
-        // Byte arrays
-        Buffer.BlockCopy(data, offset, State.RockTypeMap, 0, cellCount);
-        offset += cellCount;
-        Buffer.BlockCopy(data, offset, State.SoilTypeMap, 0, cellCount);
-        offset += cellCount;
-        Buffer.BlockCopy(data, offset, State.CloudTypeMap, 0, cellCount);
-        offset += cellCount;
-
-        // Ushort array (PlateMap)
-        Buffer.BlockCopy(data, offset, State.PlateMap, 0, cellCount * 2);
-        offset += cellCount * 2;
-
-        // ── Phase L6: optional FeatureRegistry JSON appended after binary block ──
-        if (offset + 4 <= data.Length)
+        _advanceLock.Wait();
+        try
         {
-            var jsonLen = BitConverter.ToInt32(data, offset);
-            offset += 4;
-            if (jsonLen > 0 && offset + jsonLen <= data.Length)
+            using var buffer = new MemoryStream();
+            using (var w = new BinaryWriter(buffer, System.Text.Encoding.UTF8, leaveOpen: true))
             {
-                try
-                {
-                    var registry = JsonSerializer.Deserialize<FeatureRegistry>(
-                        data.AsSpan(offset, jsonLen));
-                    if (registry != null)
-                        State.FeatureRegistry = registry;
-                }
-                catch
-                {
-                    // Ignore deserialization errors — registry is non-critical.
-                }
+                // Maps stay uncompressed so the block-wise snapshot delta remains useful.
+                w.Write(SnapshotMagic);
+                w.Write(State.GridSize);
+                w.Write(Clock.T);
+                WriteMaps(w, State);
+                WriteEngineState(w);
             }
+            return buffer.ToArray();
+        }
+        finally
+        {
+            _advanceLock.Release();
         }
     }
 
-    private static void WriteFloatArray(byte[] dest, ref int offset, float[] src)
+    private void WriteEngineState(BinaryWriter w)
     {
-        Buffer.BlockCopy(src, 0, dest, offset, src.Length * 4);
-        offset += src.Length * 4;
+        w.Write(_tectonic != null);
+        if (_tectonic == null) return;
+        var meta = new SnapshotMeta(
+            _currentSeed, TickCount, _ticksSinceLastDetection,
+            PlanetConfig.PlateTectonicsOnsetMa, PlanetConfig.PlateMobilityRampEndMa,
+            _tectonic.CaptureTickState(), _eventDeposition.LastGlobalSootMa,
+            State.FeatureRegistry, [.. EventLog.GetAll()], _coarsePendingMa, _coarseState != null);
+        var json = JsonSerializer.SerializeToUtf8Bytes(meta, SnapshotJson);
+        w.Write(json.Length);
+        w.Write(json);
+        StratigraphyCodec.Write(w, _tectonic.Stratigraphy, State.CellCount);
+        WriteTickState(w, _surface!.CaptureTickState());
+        WriteTickState(w, _atmosphere!.CaptureTickState());
+        WriteTickState(w, _vegetation!.CaptureTickState());
+        WriteTickState(w, _biomatter!.CaptureTickState());
+        if (_coarseState == null) return;
+        WriteMaps(w, _coarseState);
+        WriteTickState(w, _coarseAtmosphere!.CaptureTickState());
+        WriteTickState(w, _coarseVegetation!.CaptureTickState());
     }
 
-    private static void ReadFloatArray(byte[] src, ref int offset, float[] dest)
+    private static void WriteTickState(BinaryWriter w, double[] state)
     {
-        Buffer.BlockCopy(src, offset, dest, 0, dest.Length * 4);
-        offset += dest.Length * 4;
+        w.Write(state.Length);
+        w.Write(MemoryMarshal.AsBytes<double>(state));
+    }
+
+    private static double[] ReadTickState(BinaryReader r)
+    {
+        var state = new double[r.ReadInt32()];
+        r.BaseStream.ReadExactly(MemoryMarshal.AsBytes(state.AsSpan()));
+        return state;
+    }
+
+    /// <summary>
+    /// Restore a snapshot made by <see cref="SerializeState"/> on the same grid size. The data is
+    /// fully read before anything changes, so a bad snapshot leaves the simulation as it was.
+    /// </summary>
+    public void DeserializeState(byte[] data)
+    {
+        _advanceLock.Wait();
+        try
+        {
+            using var buffer = new MemoryStream(data);
+            using var r = new BinaryReader(buffer);
+            if (data.Length < 16 || r.ReadInt32() != SnapshotMagic)
+                throw new InvalidDataException("Not a GeoTime snapshot.");
+            var gridSize = r.ReadInt32();
+            if (gridSize != State.GridSize)
+                throw new InvalidDataException($"Snapshot is for a {gridSize} grid, not {State.GridSize}.");
+            var time = r.ReadDouble();
+            var maps = new SimulationState(gridSize);
+            ReadMaps(r, maps);
+
+            SnapshotMeta? meta = null;
+            List<StratigraphicLayer>?[]? columns = null;
+            SimulationState? coarse = null;
+            double[][] ticks = [], coarseTicks = [];
+            if (r.ReadBoolean())
+            {
+                meta = JsonSerializer.Deserialize<SnapshotMeta>(r.ReadBytes(r.ReadInt32()), SnapshotJson)
+                       ?? throw new InvalidDataException("Snapshot has no engine state.");
+                columns = StratigraphyCodec.Read(r, State.CellCount);
+                ticks = [ReadTickState(r), ReadTickState(r), ReadTickState(r), ReadTickState(r)];
+                if (meta.HasCoarse)
+                {
+                    coarse = new SimulationState(GridConstants.COARSE_GRID_SIZE);
+                    ReadMaps(r, coarse);
+                    coarseTicks = [ReadTickState(r), ReadTickState(r)];
+                }
+            }
+
+            Clock.T = time;
+            CopyMaps(maps, State);
+            Array.Fill(State.DirtyMask, true);
+            if (meta == null || _tectonic == null) return;
+
+            _currentSeed = meta.Seed;
+            TickCount = meta.TickCount;
+            _ticksSinceLastDetection = meta.TicksSinceDetection;
+            _tectonic.PlateTectonicsOnsetMa = PlanetConfig.PlateTectonicsOnsetMa = meta.OnsetMa;
+            _tectonic.PlateMobilityRampEndMa = PlanetConfig.PlateMobilityRampEndMa = meta.RampEndMa;
+            _tectonic.RestoreTickState(meta.Tectonic);
+            _tectonic.Stratigraphy.ReplaceAll(columns!);
+            _surface!.RestoreTickState(ticks[0]);
+            _atmosphere!.RestoreTickState(ticks[1]);
+            _vegetation!.RestoreTickState(ticks[2]);
+            _biomatter!.RestoreTickState(ticks[3]);
+            _eventDeposition.LastGlobalSootMa = meta.LastGlobalSootMa;
+            State.FeatureRegistry = meta.Features;
+            EventLog.ReplaceAll(meta.Events);
+            _coarsePendingMa = meta.CoarsePendingMa;
+            _coarseState = null;
+            if (coarse == null) return;
+            CreateCoarseClimate();
+            CopyMaps(coarse, _coarseState!);
+            _coarseAtmosphere!.RestoreTickState(coarseTicks[0]);
+            _coarseVegetation!.RestoreTickState(coarseTicks[1]);
+        }
+        finally
+        {
+            _advanceLock.Release();
+        }
+    }
+
+    private static void WriteMaps(BinaryWriter w, SimulationState s)
+    {
+        foreach (var m in FloatMaps(s)) w.Write(MemoryMarshal.AsBytes<float>(m));
+        foreach (var m in ByteMaps(s)) w.Write(m);
+        foreach (var m in UshortMaps(s)) w.Write(MemoryMarshal.AsBytes<ushort>(m));
+    }
+
+    private static void ReadMaps(BinaryReader r, SimulationState s)
+    {
+        foreach (var m in FloatMaps(s)) r.BaseStream.ReadExactly(MemoryMarshal.AsBytes(m.AsSpan()));
+        foreach (var m in ByteMaps(s)) r.BaseStream.ReadExactly(m);
+        foreach (var m in UshortMaps(s)) r.BaseStream.ReadExactly(MemoryMarshal.AsBytes(m.AsSpan()));
+    }
+
+    private static void CopyMaps(SimulationState from, SimulationState to)
+    {
+        foreach (var (a, b) in FloatMaps(from).Zip(FloatMaps(to))) a.CopyTo(b, 0);
+        foreach (var (a, b) in ByteMaps(from).Zip(ByteMaps(to))) a.CopyTo(b, 0);
+        foreach (var (a, b) in UshortMaps(from).Zip(UshortMaps(to))) a.CopyTo(b, 0);
     }
 
     public void Dispose() { _gpu.Dispose(); _advanceLock.Dispose(); }

@@ -80,7 +80,7 @@ public sealed class CrossSectionEngine(int sampleCount = CrossSectionEngine.DEFA
             {
                 DistanceKm = distKm,
                 SurfaceElevation = _state.HeightMap[ci],
-                CrustThicknessKm = _state.CrustThicknessMap[ci] / 1000.0,
+                CrustThicknessKm = _state.CrustThicknessMap[ci], // already in km
                 SoilType = (SoilOrder)_state.SoilTypeMap[ci],
                 SoilDepthM = _state.SoilDepthMap[ci],
                 Layers = _strat.GetLayers(ci).Select(l => l.Clone()).ToList(),

@@ -43,9 +43,10 @@ public sealed class GeminiProvider : ILlmProvider
 
         try
         {
-            var model = cfg.Model ?? DefaultModel;
-            var url   = $"{BaseUrl}/v1beta/models/{model}?key={cfg.ApiKey}";
-            var resp  = await _http.GetAsync(url, ct);
+            var model = cfg.Model.OrDefault(DefaultModel);
+            var url   = $"{BaseUrl}/v1beta/models/{model}";
+            using var request = BuildRequest(HttpMethod.Get, url, cfg.ApiKey!);
+            using var resp    = await _http.SendAsync(request, ct);
             if (resp.IsSuccessStatusCode)
                 return new LlmProviderStatus(true, "Connected", false);
             return new LlmProviderStatus(false, $"HTTP {(int)resp.StatusCode}", false);
@@ -59,8 +60,8 @@ public sealed class GeminiProvider : ILlmProvider
     public async Task<string> GenerateAsync(string systemPrompt, string userPrompt, CancellationToken ct = default)
     {
         var cfg   = GetConfig();
-        var model = cfg.Model ?? DefaultModel;
-        var url   = $"{BaseUrl}/v1beta/models/{model}:generateContent?key={cfg.ApiKey}";
+        var model = cfg.Model.OrDefault(DefaultModel);
+        var url   = $"{BaseUrl}/v1beta/models/{model}:generateContent";
 
         var body = new
         {
@@ -73,7 +74,8 @@ public sealed class GeminiProvider : ILlmProvider
             if (attempt > 0)
                 await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)), ct);
 
-            var resp = await _http.PostAsJsonAsync(url, body, ct);
+            using var request = BuildRequest(HttpMethod.Post, url, cfg.ApiKey!, body);
+            using var resp    = await _http.SendAsync(request, ct);
             if (resp.StatusCode == System.Net.HttpStatusCode.TooManyRequests && attempt < 3)
                 continue;
             resp.EnsureSuccessStatusCode();
@@ -95,8 +97,8 @@ public sealed class GeminiProvider : ILlmProvider
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         var cfg   = GetConfig();
-        var model = cfg.Model ?? DefaultModel;
-        var url   = $"{BaseUrl}/v1beta/models/{model}:streamGenerateContent?alt=sse&key={cfg.ApiKey}";
+        var model = cfg.Model.OrDefault(DefaultModel);
+        var url   = $"{BaseUrl}/v1beta/models/{model}:streamGenerateContent?alt=sse";
 
         var body = new
         {
@@ -104,10 +106,7 @@ public sealed class GeminiProvider : ILlmProvider
             contents = new[] { new { role = "user", parts = new[] { new { text = userPrompt } } } },
         };
 
-        var request = new HttpRequestMessage(HttpMethod.Post, url)
-        {
-            Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"),
-        };
+        using var request = BuildRequest(HttpMethod.Post, url, cfg.ApiKey!, body);
 
         using var resp   = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         resp.EnsureSuccessStatusCode();
@@ -122,15 +121,28 @@ public sealed class GeminiProvider : ILlmProvider
             var json = line["data: ".Length..];
             if (json == "[DONE]") break;
             using var doc = JsonDocument.Parse(json);
-            var text = doc.RootElement
-                          .GetProperty("candidates")[0]
-                          .GetProperty("content")
-                          .GetProperty("parts")[0]
-                          .GetProperty("text")
-                          .GetString() ?? "";
+            // The final chunk may carry only a finish reason or usage metadata, with no text parts.
+            if (!doc.RootElement.TryGetProperty("candidates", out var candidates)
+                || candidates.GetArrayLength() == 0
+                || !candidates[0].TryGetProperty("content", out var content)
+                || !content.TryGetProperty("parts", out var parts)
+                || parts.GetArrayLength() == 0
+                || !parts[0].TryGetProperty("text", out var textEl))
+                continue;
+            var text = textEl.GetString() ?? "";
             if (!string.IsNullOrEmpty(text))
                 yield return text;
         }
+    }
+
+    /// <summary>The key goes in a header rather than the URL so it cannot end up in request logs.</summary>
+    private static HttpRequestMessage BuildRequest(HttpMethod method, string url, string apiKey, object? body = null)
+    {
+        var req = new HttpRequestMessage(method, url);
+        req.Headers.Add("x-goog-api-key", apiKey);
+        if (body != null)
+            req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+        return req;
     }
 
     private ProviderSettings GetConfig() =>

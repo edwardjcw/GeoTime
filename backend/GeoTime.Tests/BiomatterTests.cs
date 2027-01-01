@@ -311,7 +311,7 @@ public class BiomatterTests
 
         var initialO2 = atmo.O2;
         engine.Initialize(state, atmo, strat);
-        engine.Tick(-4000, 1.0);
+        engine.Tick(-2000, 1.0); // after volcanic reductants have faded
 
         Assert.True(atmo.O2 >= initialO2, "O₂ should increase from cyanobacteria/plankton photosynthesis");
     }

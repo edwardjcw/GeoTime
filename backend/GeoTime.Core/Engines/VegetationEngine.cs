@@ -22,6 +22,7 @@ public sealed class VegetationEngine(
     public const double FIRE_BURN_FRAC = 0.6;
 
     private readonly Xoshiro256ss _rng = new(seed);
+    private readonly double[] _fireRolls = new double[gridSize * gridSize];
     private SimulationState? _state;
     private double _accumulator;
     public bool Enabled { get; } = enabled;
@@ -33,8 +34,25 @@ public sealed class VegetationEngine(
         if (!Enabled || _state == null || deltaMa <= 0) return null;
         _accumulator += deltaMa;
         VegetationTickResult? last = null;
-        while (_accumulator >= minTick) { _accumulator -= minTick; last = Process(timeMa - _accumulator, minTick); }
+        while (_accumulator >= minTick - SurfaceEngine.TickEpsilon) { _accumulator = Math.Max(0, _accumulator - minTick); last = Process(timeMa - _accumulator, minTick); }
         return last;
+    }
+
+    /// <summary>Cross-tick state: [accumulator, RNG (8)].</summary>
+    public double[] CaptureTickState()
+    {
+        var s = new double[1 + Xoshiro256ss.StateDoubles];
+        s[0] = _accumulator;
+        _rng.CopyStateTo(s.AsSpan(1));
+        return s;
+    }
+
+    /// <summary>Restore <see cref="CaptureTickState"/> output; missing trailing values are left alone.</summary>
+    public void RestoreTickState(double[]? s)
+    {
+        if (s == null) return;
+        if (s.Length > 0) _accumulator = s[0];
+        if (s.Length > 1) _rng.RestoreStateFrom(s.AsSpan(1));
     }
 
     public static double ComputeNPP(double tempC, double precipMm)
@@ -63,7 +81,7 @@ public sealed class VegetationEngine(
 
         // Pre-generate per-cell fire random rolls sequentially to maintain
         // determinism while allowing the main loop to run in parallel.
-        var fireRolls = new double[cc];
+        var fireRolls = _fireRolls;
         for (var i = 0; i < cc; i++)
             fireRolls[i] = _rng.Next();
 
@@ -75,10 +93,8 @@ public sealed class VegetationEngine(
             () => (bio: 0.0, npp: 0.0, veg: 0, fire: 0),
             (i, _, local) =>
             {
-                // Fast path: skip cells that are not dirty and have no biomass to maintain.
-                if (!sv.DirtyMask[i] && sv.BiomassMap[i] < 1e-4f)
-                    return local;
-
+                // DirtyMask is not consulted: it only covers height changes in the latest tectonic
+                // tick, so bare land whose climate or soil became habitable would never be colonised.
                 double h = sv.HeightMap[i], temp = sv.TemperatureMap[i];
                 double precip = sv.PrecipitationMap[i], soilD = sv.SoilDepthMap[i];
                 double biomass = sv.BiomassMap[i];

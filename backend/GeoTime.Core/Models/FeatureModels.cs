@@ -13,6 +13,12 @@ public enum FeatureType
     MountainPeak,
     Rift,
     SubductionZone,
+    /// <summary>Welded boundary between distinct crustal terranes within a continent.</summary>
+    Suture,
+    /// <summary>Ancient stable shield nucleus in a plate interior (old rock, far from margins).</summary>
+    Craton,
+    /// <summary>Elevated crust at a plate margin (collision/subduction belt).</summary>
+    Orogen,
     HotspotChain,
     ImpactBasin,
     River,
@@ -83,4 +89,8 @@ public class FeatureRegistry
 {
     public Dictionary<string, DetectedFeature> Features { get; init; } = [];
     public long LastUpdatedTick { get; set; }
+    /// <summary>Seed used for feature names, so later features are named consistently.</summary>
+    public uint PlanetSeed { get; set; }
+    /// <summary>Next unused ID number per type prefix. IDs are never reused.</summary>
+    public Dictionary<string, int> NextFeatureIndex { get; init; } = [];
 }

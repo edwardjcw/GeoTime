@@ -9,79 +9,95 @@ public sealed class WeatherEngine(int gridSize)
     private const double CYCLONE_SST = 26;
     private const double CYCLONE_LAT_MIN = 5;
     private const double CYCLONE_LAT_MAX = 20;
-    private const double FRONTAL_PRECIP = 500;
-    private const double OROG_WINDWARD = 2.0;
-    private const double OROG_LEEWARD = 0.5;
-    private const double OROG_HEIGHT = 500;
+    private const double STORM_PRECIP = 500;
+    private const double OROG_LEEWARD = 0.6;
+    private const double OROG_MIN_STEP = 150;       // m between neighbours that counts as relief
+    private const double OROG_MAX_BOOST = 1.5;
+    private const double OCEAN_RECHARGE_KM = 600;   // distance over which sea air re-moistens
+    private const double LAND_DRYING_KM = 2500;     // distance over which inland air dries out
+    private const double MIN_AIR_MOISTURE = 0.2;
+    private const double RELAX_PER_MA = 0.7;
+    private const int REFERENCE_GRID = 128;
+
+    private readonly double[] _rolls = new double[gridSize * gridSize * 3];
+
+    /// <summary>
+    /// Zonal-mean annual precipitation (mm/yr) by latitude: wet ITCZ, dry subtropics,
+    /// wet mid-latitude storm tracks, dry poles. Smooth in latitude.
+    /// </summary>
+    public static double ZonalPrecipitation(double latDeg)
+    {
+        var absLat = Math.Abs(latDeg);
+        return 150
+            + 1800 * Math.Exp(-Math.Pow(absLat / 11, 2))
+            + 800 * Math.Exp(-Math.Pow((absLat - 48) / 12, 2));
+    }
+
+    /// <summary>Cold air holds less water.</summary>
+    private static double TemperatureFactor(double tempC)
+        => Math.Clamp(0.25 + 0.75 * (tempC + 20) / 40, 0.15, 1.3);
 
     public WeatherResult Tick(double _timeMa, double deltaMa, SimulationState state, Xoshiro256ss rng)
     {
-        var cc = gridSize * gridSize;
-
         // Pre-generate random rolls sequentially to maintain determinism across
-        // parallel execution.  Each cell gets 3 rolls (frontal, extratropical, tropical).
-        var roll = new double[cc * 3];
+        // parallel execution.  Each cell gets 3 rolls (variability, extratropical, tropical).
+        var roll = _rolls;
         for (var i = 0; i < roll.Length; i++)
             roll[i] = rng.NextFloat(0.0, 1.0);
 
+        // Precipitation moves toward the current climate; exponential, so step size does not matter.
+        var relax = 1 - Math.Exp(-RELAX_PER_MA * deltaMa);
+        // Storm chance is per area, not per cell, so finer grids do not get more storms.
+        var stormScale = deltaMa * Math.Min(4, Math.Pow((double)REFERENCE_GRID / gridSize, 2));
+
         int fronts = 0, cyclones = 0, precipCells = 0;
-        var tropicals = new System.Collections.Concurrent.ConcurrentBag<TropicalCyclone>();
+        // Per-row lists keep the cyclone order independent of thread scheduling.
+        var tropicalsByRow = new List<TropicalCyclone>?[gridSize];
         var lockObj = new object();
 
         Parallel.For(0, gridSize,
-            () => (fronts: 0, cyclones: 0, precipCells: 0),
+            () => (fronts: 0, cyclones: 0, precipCells: 0, air: new double[gridSize], relief: new double[gridSize]),
             (row, _, local) =>
             {
-                var latDeg = 90.0 - (double)row / (gridSize - 1) * 180;
+                var latDeg = GridGeometry.RowLatDeg(row, gridSize);
                 var absLat = Math.Abs(latDeg);
+                var zonal = ZonalPrecipitation(latDeg);
+                var isFrontal = absLat is < 10 or (> 40 and < 60);
+                TraceMoisture(state, row, local.air, local.relief);
 
                 for (var col = 0; col < gridSize; col++)
                 {
                     var i = row * gridSize + col;
-                    var r0 = roll[i * 3 + 0];
                     var r1 = roll[i * 3 + 1];
                     var r2 = roll[i * 3 + 2];
 
                     double h = state.HeightMap[i], temp = state.TemperatureMap[i];
-                    double windU = state.WindUMap[i];
                     var isOcean = h < 0;
-                    var moistBase = isOcean ? 1.0 : 0.4;
-                    var tempFactor = Math.Max(0, (temp + 10) / 50);
-                    var moisture = moistBase * tempFactor;
-
-                    var oroMult = 1.0;
-                    if (h > OROG_HEIGHT)
-                    {
-                        var nc = (col + (windU > 0 ? -1 : 1) + gridSize) % gridSize;
-                        double nh = state.HeightMap[row * gridSize + nc];
-                        oroMult = h > nh ? OROG_WINDWARD * (1 + (h - nh) / 2000) : OROG_LEEWARD;
-                    }
-
-                    var atPolar = absLat is > 55 and < 65;
-                    var atITCZ = absLat < 10;
-                    double frontalP = 0;
-                    if (atPolar) { frontalP = FRONTAL_PRECIP * moisture * (0.5 + r0); local.fronts++; }
-                    else if (atITCZ) { frontalP = FRONTAL_PRECIP * moisture * 1.5 * (0.7 + 0.6 * r0); local.fronts++; }
+                    var moisture = Math.Clamp(local.air[col] * TemperatureFactor(temp), 0, 1);
+                    if (isFrontal) local.fronts++;
 
                     double cyclonicP = 0;
-                    if (absLat is > 30 and < 60 && r1 < 0.002 * deltaMa)
-                    { cyclonicP = FRONTAL_PRECIP * moisture * (1 + 2 * r2); local.cyclones++; }
+                    if (absLat is > 30 and < 60 && r1 < 0.002 * stormScale)
+                    { cyclonicP = STORM_PRECIP * moisture * (1 + 2 * r2); local.cyclones++; }
 
                     if (isOcean && temp > CYCLONE_SST && absLat is > CYCLONE_LAT_MIN and < CYCLONE_LAT_MAX
-                        && r2 < 0.0005 * deltaMa)
+                        && r2 < 0.0005 * stormScale)
                     {
                         var lon = (double)col / gridSize * 360 - 180;
                         var intensity = Math.Clamp((int)((temp - CYCLONE_SST) / 2) + 1, 1, 5);
-                        tropicals.Add(new TropicalCyclone { Lat = latDeg, Lon = lon, Intensity = intensity });
-                        cyclonicP += FRONTAL_PRECIP * 4 * moisture;
+                        (tropicalsByRow[row] ??= []).Add(new TropicalCyclone { Lat = latDeg, Lon = lon, Intensity = intensity });
+                        cyclonicP += STORM_PRECIP * 4 * moisture;
                     }
 
-                    var total = (frontalP + cyclonicP) * oroMult * deltaMa;
-                    state.PrecipitationMap[i] = (float)Math.Max(0, state.PrecipitationMap[i] * 0.9 + total * 0.1);
-                    if (state.PrecipitationMap[i] > 10) local.precipCells++;
+                    var variability = 0.85 + 0.3 * roll[i * 3];
+                    var target = (zonal * TemperatureFactor(temp) * (0.25 + 0.95 * local.air[col]) * variability + cyclonicP)
+                                 * local.relief[col];
+                    var precip = Math.Max(0, state.PrecipitationMap[i] + (target - state.PrecipitationMap[i]) * relax);
+                    state.PrecipitationMap[i] = (float)precip;
+                    if (precip > 10) local.precipCells++;
 
-                    state.CloudTypeMap[i] = (byte)AssignCloud(temp, state.PrecipitationMap[i], moisture, absLat);
-                    state.CloudCoverMap[i] = (float)Math.Clamp(moisture * 0.7 + state.PrecipitationMap[i] / 5000, 0, 1);
+                    state.CloudTypeMap[i] = (byte)AssignCloud(temp, precip, moisture, absLat);
+                    state.CloudCoverMap[i] = (float)Math.Clamp(moisture * 0.6 + precip / 5000, 0, 1);
                 }
                 return local;
             },
@@ -95,14 +111,56 @@ public sealed class WeatherEngine(int gridSize)
                 }
             });
 
-        var tropicalList = tropicals.ToList();
+        var tropicalList = tropicalsByRow.Where(l => l != null).SelectMany(l => l!).ToList();
         return new WeatherResult { FrontCount = fronts, CycloneCount = cyclones + tropicalList.Count, TropicalCyclones = tropicalList, PrecipCells = precipCells };
+    }
+
+    /// <summary>
+    /// Follows air along one latitude circle in the wind direction. It picks up moisture over sea,
+    /// dries over land, and rains out when it climbs, which leaves a rain shadow behind mountains.
+    /// </summary>
+    private void TraceMoisture(SimulationState state, int row, double[] air, double[] relief)
+    {
+        double windSum = 0;
+        for (var col = 0; col < gridSize; col++) windSum += state.WindUMap[row * gridSize + col];
+        var step = windSum >= 0 ? 1 : -1; // U is eastward
+
+        var cellKm = 2 * Math.PI * GridGeometry.EarthRadiusKm * GridGeometry.RowWeight(row, gridSize) / gridSize;
+        var recharge = 1 - Math.Exp(-cellKm / OCEAN_RECHARGE_KM);
+        var keep = Math.Exp(-cellKm / LAND_DRYING_KM);
+
+        var moisture = 1.0;
+        // The first lap only settles the starting value, since the circle has no beginning.
+        for (var k = 0; k < 2 * gridSize; k++)
+        {
+            var col = step > 0 ? k % gridSize : gridSize - 1 - k % gridSize;
+            double h = state.HeightMap[row * gridSize + col];
+            var upwind = Math.Max(0, state.HeightMap[row * gridSize + (col - step + gridSize) % gridSize]);
+            var climb = Math.Max(0, h) - upwind;
+
+            if (h < 0) moisture += (1 - moisture) * recharge;
+            else moisture *= keep;
+
+            var boost = 1.0;
+            if (climb > OROG_MIN_STEP)
+            {
+                boost += Math.Min(OROG_MAX_BOOST, climb / 1000);
+                air[col] = Math.Max(MIN_AIR_MOISTURE, moisture);
+                moisture *= Math.Exp(-climb / 3000);
+            }
+            else
+            {
+                if (climb < -OROG_MIN_STEP && h >= 0) boost = OROG_LEEWARD;
+                air[col] = Math.Max(MIN_AIR_MOISTURE, moisture);
+            }
+            relief[col] = boost;
+            moisture = Math.Max(MIN_AIR_MOISTURE, moisture);
+        }
     }
 
     private static CloudGenus AssignCloud(double temp, double precip, double moisture, double absLat)
     {
         if (moisture < 0.1 && precip < 50) return CloudGenus.NONE;
-        if (absLat < 20 && temp > 20) return CloudGenus.CIRRUS;
         switch (precip)
         {
             case > 400 when temp > 10:
@@ -110,6 +168,8 @@ public sealed class WeatherEngine(int gridSize)
             case > 200:
                 return CloudGenus.NIMBOSTRATUS;
         }
+
+        if (absLat < 20 && temp > 20) return CloudGenus.CIRRUS;
 
         switch (temp)
         {

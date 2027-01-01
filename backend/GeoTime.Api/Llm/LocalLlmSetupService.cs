@@ -1,6 +1,10 @@
-using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 
 namespace GeoTime.Api.Llm;
@@ -11,22 +15,25 @@ namespace GeoTime.Api.Llm;
 /// <see cref="Channel{T}"/>; the SSE endpoint in Program.cs drains that channel and
 /// forwards events to the browser.
 /// </summary>
-public sealed class LocalLlmSetupService
+public sealed partial class LocalLlmSetupService
 {
     private readonly LlmSettingsService _settings;
     private readonly HttpClient _http;
-    private readonly LlamaSharpProvider _llamaSharp;
+    private readonly ISetupProcessRunner _processes;
+    private readonly IInstallerVerifier _installerVerifier;
 
     // Per-provider channels so the user can check progress after re-opening the panel.
     private readonly Dictionary<string, Channel<LlmSetupProgress>> _channels = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, Task> _tasks = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _lock = new();
 
-    public LocalLlmSetupService(LlmSettingsService settings, HttpClient http, LlamaSharpProvider llamaSharp)
+    public LocalLlmSetupService(LlmSettingsService settings, HttpClient http,
+        ISetupProcessRunner? processes = null, IInstallerVerifier? installerVerifier = null)
     {
         _settings   = settings;
         _http       = http;
-        _llamaSharp = llamaSharp;
+        _processes  = processes ?? new SetupProcessRunner();
+        _installerVerifier = installerVerifier ?? new OllamaInstallerVerifier();
     }
 
     /// <summary>
@@ -43,9 +50,10 @@ public sealed class LocalLlmSetupService
             var channel = Channel.CreateUnbounded<LlmSetupProgress>();
             _channels[provider] = channel;
 
+            // Task.Run keeps process launches and file checks out of the lock and the request.
             var task = provider.Equals("Ollama", StringComparison.OrdinalIgnoreCase)
-                ? RunOllamaSetup(channel.Writer)
-                : RunLlamaSharpSetup(channel.Writer);
+                ? Task.Run(() => RunOllamaSetup(channel.Writer))
+                : Task.Run(() => RunLlamaSharpSetup(channel.Writer));
 
             _tasks[provider] = task;
             return channel.Reader;
@@ -67,7 +75,7 @@ public sealed class LocalLlmSetupService
     {
         try
         {
-            await Emit(writer, "Checking prerequisites", 5, "Verifying curl/wget and OS");
+            await Emit(writer, "Checking prerequisites", 5, "Reading configuration");
 
             var model   = GetModel("Ollama");
             var baseUrl = GetBaseUrl("Ollama");
@@ -77,7 +85,7 @@ public sealed class LocalLlmSetupService
             bool ollamaInstalled = false;
             try
             {
-                var version = await RunProcess("ollama", "--version");
+                var version = await RunProcess(OllamaExe(), "--version");
                 ollamaInstalled = !string.IsNullOrWhiteSpace(version);
                 if (ollamaInstalled)
                     await Emit(writer, "Ollama found", 15, version.Trim());
@@ -85,12 +93,7 @@ public sealed class LocalLlmSetupService
             catch { /* not installed */ }
 
             if (!ollamaInstalled)
-            {
-                await Emit(writer, "Downloading Ollama installer", 20, "Fetching installer script");
-                await DownloadOllamaInstaller(writer);
-                await Emit(writer, "Installing Ollama", 40, "Running installer");
                 await InstallOllama(writer);
-            }
 
             await Emit(writer, "Starting Ollama service", 50, "Running 'ollama serve'");
             await StartOllamaService(writer, baseUrl);
@@ -116,118 +119,146 @@ public sealed class LocalLlmSetupService
         }
     }
 
-    private async Task DownloadOllamaInstaller(ChannelWriter<LlmSetupProgress> writer)
+    private async Task InstallOllama(ChannelWriter<LlmSetupProgress> writer)
     {
-        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        var isWindows = OperatingSystem.IsWindows();
+        var url = isWindows ? "https://ollama.com/download/OllamaSetup.exe" : "https://ollama.com/install.sh";
+
+        // A fresh private directory, so no other program can plant or swap the file we are about to run.
+        var dir  = Directory.CreateTempSubdirectory("geotime-ollama-").FullName;
+        var path = Path.Combine(dir, isWindows ? "OllamaSetup.exe" : "ollama-install.sh");
+        try
         {
-            // Download install.sh
-            using var resp = await _http.GetAsync("https://ollama.com/install.sh");
-            var bytes = await resp.Content.ReadAsByteArrayAsync();
-            var path  = Path.Combine(Path.GetTempPath(), "ollama-install.sh");
-            await File.WriteAllBytesAsync(path, bytes);
-            await Emit(writer, "Installer downloaded", 30, $"{bytes.Length / 1024} KB");
+            await Emit(writer, "Downloading Ollama installer", 20, url);
+            await DownloadInstaller(url, path);
+            await Emit(writer, "Installer downloaded", 30, $"{new FileInfo(path).Length / 1024} KB");
+
+            if (isWindows)
+            {
+                // Hold the file open without write sharing, so what was verified is what runs.
+                await using var hold = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                await Emit(writer, "Verifying installer", 35, "Checking the publisher signature");
+                _installerVerifier.EnsureTrusted(path);
+                await Emit(writer, "Installing Ollama", 40, "Running installer");
+                // OllamaSetup.exe is an Inno Setup installer; these are its unattended switches.
+                await RunProcess(path, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART");
+            }
+            else
+            {
+                await Emit(writer, "Installing Ollama", 40, "Running installer");
+                await RunProcess("sh", path);
+            }
+            await Emit(writer, "Ollama installed", 45, "Done");
         }
-        else
+        finally
         {
-            await Emit(writer, "Downloading installer", 25, "Downloading Ollama Windows installer");
-            using var resp  = await _http.GetAsync("https://ollama.com/download/OllamaSetup.exe");
-            var bytes = await resp.Content.ReadAsByteArrayAsync();
-            var path  = Path.Combine(Path.GetTempPath(), "OllamaSetup.exe");
-            await File.WriteAllBytesAsync(path, bytes);
-            await Emit(writer, "Installer downloaded", 30, $"{bytes.Length / 1024} KB");
+            try { Directory.Delete(dir, recursive: true); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* left in temp */ }
         }
     }
 
-    private async Task InstallOllama(ChannelWriter<LlmSetupProgress> writer)
+    private async Task DownloadInstaller(string url, string path)
     {
-        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        // Stream the body: the installer is far too large to buffer within HttpClient's timeout.
+        using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"Installer download failed: HTTP {(int)resp.StatusCode}");
+
+        await using var src  = await resp.Content.ReadAsStreamAsync();
+        await using var dest = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+        await src.CopyToAsync(dest);
+
+        if (resp.Content.Headers.ContentLength is { } expected && dest.Length != expected)
+            throw new InvalidOperationException("Installer download was incomplete.");
+    }
+
+    /// <summary>
+    /// The ollama program. A just-run Windows installer changes PATH only for new processes, so its
+    /// default install location is checked first.
+    /// </summary>
+    private static string OllamaExe()
+    {
+        if (OperatingSystem.IsWindows())
         {
-            var path = Path.Combine(Path.GetTempPath(), "ollama-install.sh");
-            var output = await RunProcess("sh", path);
-            foreach (var line in output.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-                await Emit(writer, "Installing", 35, line.Trim());
+            var installed = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "Programs", "Ollama", "ollama.exe");
+            if (File.Exists(installed)) return installed;
         }
-        else
-        {
-            var path   = Path.Combine(Path.GetTempPath(), "OllamaSetup.exe");
-            var output = await RunProcess(path, "/S");
-            await Emit(writer, "Installing", 38, output.Length > 0 ? output.Trim() : "Done");
-        }
+        return "ollama";
     }
 
     private async Task StartOllamaService(ChannelWriter<LlmSetupProgress> writer, string baseUrl)
     {
-        // Fire & forget — don't await; Ollama serve runs as a daemon
-        try
+        if (await IsOllamaUp(baseUrl))
         {
-            var psi = new ProcessStartInfo("ollama", "serve")
-            {
-                UseShellExecute        = false,
-                RedirectStandardOutput = false,
-                RedirectStandardError  = false,
-            };
-            Process.Start(psi);
+            await Emit(writer, "Ollama service running", 55, "Already running");
+            return;
         }
-        catch { /* already running or not installed */ }
+
+        // Fire & forget — don't await; Ollama serve runs as a daemon
+        try { _processes.StartDetached(OllamaExe(), ["serve"]); }
+        catch { /* not installed; the health check below reports it */ }
 
         // Wait up to 30 s for /api/tags to respond
         for (int i = 0; i < 30; i++)
         {
             await Task.Delay(1000);
-            try
+            if (await IsOllamaUp(baseUrl))
             {
-                var r = await _http.GetAsync($"{baseUrl}/api/tags");
-                if (r.IsSuccessStatusCode)
-                {
-                    await Emit(writer, "Ollama service running", 55, "Health check passed");
-                    return;
-                }
+                await Emit(writer, "Ollama service running", 55, "Health check passed");
+                return;
             }
-            catch { /* still starting */ }
             await Emit(writer, "Waiting for Ollama", 52, $"Attempt {i + 1}/30");
         }
         throw new TimeoutException("Ollama service did not start within 30 seconds.");
     }
 
+    private async Task<bool> IsOllamaUp(string baseUrl)
+    {
+        try
+        {
+            using var r = await _http.GetAsync($"{baseUrl}/api/tags");
+            return r.IsSuccessStatusCode;
+        }
+        catch { return false; /* still starting */ }
+    }
+
     private async Task PullOllamaModel(ChannelWriter<LlmSetupProgress> writer, string model)
     {
-        // ollama pull emits JSON progress lines
-        var psi = new ProcessStartInfo("ollama", $"pull {model}")
-        {
-            UseShellExecute        = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError  = true,
-        };
+        if (model.StartsWith('-'))
+            throw new InvalidOperationException($"Invalid model name '{model}'.");
 
-        using var proc = Process.Start(psi)
-            ?? throw new InvalidOperationException("Failed to start 'ollama pull'");
-
-        string? line;
-        while ((line = await proc.StandardOutput.ReadLineAsync()) != null)
+        // ollama pull redraws its progress line on stderr
+        var result = await _processes.RunAsync(OllamaExe(), ["pull", model], line =>
         {
-            if (string.IsNullOrWhiteSpace(line)) continue;
-            try
-            {
-                using var doc = JsonDocument.Parse(line);
-                var status = doc.RootElement.TryGetProperty("status", out var s) ? s.GetString() ?? "" : "";
-                long completed = doc.RootElement.TryGetProperty("completed", out var c) ? c.GetInt64() : 0;
-                long total     = doc.RootElement.TryGetProperty("total",     out var t) ? t.GetInt64() : 0;
-                var detail     = total > 0
-                    ? $"{completed / (1024 * 1024)} MB / {total / (1024 * 1024)} MB ({100 * completed / total}%)"
-                    : status;
-                int pct = total > 0 ? (int)(60 + 25 * completed / total) : 70;
-                await Emit(writer, $"Pulling {model}", pct, detail);
-            }
-            catch { await Emit(writer, $"Pulling {model}", 70, line.Trim()); }
-        }
-
-        await proc.WaitForExitAsync();
-        if (proc.ExitCode != 0)
-        {
-            var err = await proc.StandardError.ReadToEndAsync();
-            throw new InvalidOperationException($"'ollama pull' failed: {err}");
-        }
+            var (pct, detail) = ParsePullProgress(line);
+            if (detail.Length > 0)
+                writer.TryWrite(new LlmSetupProgress($"Pulling {model}", pct, detail, false, false, null));
+        });
+        if (result.ExitCode != 0)
+            throw new InvalidOperationException($"'ollama pull' failed: {LastLine(result.Error)}");
     }
+
+    /// <summary>Map a line of 'ollama pull' output to overall progress (60–85 %) and display text.</summary>
+    internal static (int Percent, string Detail) ParsePullProgress(string line)
+    {
+        var detail = AnsiEscape().Replace(line, "").Trim();
+        var match  = Percentage().Match(detail);
+        var pct    = match.Success ? 60 + 25 * Math.Min(int.Parse(match.Groups[1].Value), 100) / 100 : 60;
+        return (pct, detail);
+    }
+
+    private static string LastLine(string text) =>
+        text.Split('\n')
+            .Select(l => AnsiEscape().Replace(l, "").Trim())
+            .LastOrDefault(l => l.Length > 0) ?? "no error output";
+
+    [GeneratedRegex(@"\x1B\[[0-9;?]*[A-Za-z]")]
+    private static partial Regex AnsiEscape();
+
+    [GeneratedRegex(@"\b(\d{1,3})%")]
+    private static partial Regex Percentage();
 
     private async Task VerifyOllama(ChannelWriter<LlmSetupProgress> writer, string baseUrl, string model)
     {
@@ -237,7 +268,7 @@ public sealed class LocalLlmSetupService
             stream   = false,
             messages = new[] { new { role = "user", content = "Reply with the single word: ready" } },
         };
-        var resp = await _http.PostAsJsonAsync($"{baseUrl}/api/chat", body);
+        using var resp = await _http.PostAsJsonAsync($"{baseUrl}/api/chat", body);
         resp.EnsureSuccessStatusCode();
         await Emit(writer, "Verification passed", 95, "Model responded correctly");
     }
@@ -251,14 +282,14 @@ public sealed class LocalLlmSetupService
             await Emit(writer, "Checking prerequisites", 5, "Verifying disk space and write permissions");
 
             var cfg      = _settings.ProviderConfigs.TryGetValue("LlamaSharp", out var c) ? c : new ProviderSettings();
-            var modelUrl = cfg.ModelUrl
-                ?? "https://huggingface.co/google/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf";
-            var modelPath = cfg.ModelPath
-                ?? Path.Combine(
+            var modelUrl = cfg.ModelUrl.OrDefault(
+                "https://huggingface.co/google/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q4_K_M.gguf");
+            var modelPath = cfg.ModelPath.OrDefault(
+                Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                    "GeoTime", "models", "gemma-3-4b.gguf");
+                    "GeoTime", "models", "gemma-3-4b.gguf"));
 
-            var modelDir = Path.GetDirectoryName(modelPath)!;
+            var modelDir = Path.GetDirectoryName(Path.GetFullPath(modelPath))!;
             Directory.CreateDirectory(modelDir);
 
             await Emit(writer, "Determining model URL", 10, modelUrl);
@@ -270,7 +301,7 @@ public sealed class LocalLlmSetupService
 
             await Emit(writer, "Inference unavailable", 92,
                 "GGUF validated; LlamaSharp generation is not implemented in this build");
-            _settings.UpdateProviderConfig("LlamaSharp", cfg with { ModelPath = modelPath });
+            _settings.UpdateProviderConfig("LlamaSharp", new ProviderSettings { ModelPath = modelPath });
             _settings.Save();
 
             await writer.WriteAsync(new LlmSetupProgress(
@@ -291,43 +322,127 @@ public sealed class LocalLlmSetupService
         }
     }
 
+    /// <summary>
+    /// Download a model to <paramref name="destPath"/>. Data goes to a <c>.part</c> file, which a later
+    /// attempt resumes, and is moved into place only once it is complete and valid.
+    /// </summary>
     private async Task DownloadGguf(ChannelWriter<LlmSetupProgress> writer, string url, string destPath)
     {
-        long existingBytes = File.Exists(destPath) ? new FileInfo(destPath).Length : 0;
+        // The name depends on the URL so that a partial file is never continued with another model's data.
+        var urlHash  = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(url)))[..8].ToLowerInvariant();
+        var partPath = $"{destPath}.{urlHash}.part";
 
-        var request = new HttpRequestMessage(HttpMethod.Get, url);
-        if (existingBytes > 0)
+        if (!File.Exists(partPath) && File.Exists(destPath))
         {
-            request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(existingBytes, null);
-            await Emit(writer, "Resuming download", 15, $"Resuming from {existingBytes / (1024 * 1024)} MB");
+            var length = new FileInfo(destPath).Length;
+            using var probe = await RequestFrom(url, length);
+            if (TotalLength(probe) == length)
+            {
+                await Emit(writer, "Model already downloaded", 85, destPath);
+                return;
+            }
         }
-        else
+
+        var existing = File.Exists(partPath) ? new FileInfo(partPath).Length : 0;
+        var resp     = await RequestFrom(url, existing);
+        try
         {
-            await Emit(writer, "Downloading model", 15, "Starting download");
+            if (existing > 0)
+            {
+                var complete  = resp.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable
+                                && TotalLength(resp) == existing;
+                var resumable = resp.StatusCode == HttpStatusCode.PartialContent
+                                && resp.Content.Headers.ContentRange?.From == existing;
+                if (complete)
+                {
+                    await Emit(writer, "Download already complete", 85, $"{existing / (1024 * 1024)} MB");
+                    MoveIntoPlace(partPath, destPath);
+                    return;
+                }
+                if (resumable)
+                {
+                    await Emit(writer, "Resuming download", 15, $"Resuming from {existing / (1024 * 1024)} MB");
+                }
+                else
+                {
+                    // 200 already carries the whole file. Anything else here is unusable: ask again.
+                    if (resp.StatusCode is HttpStatusCode.PartialContent or HttpStatusCode.RequestedRangeNotSatisfiable)
+                    {
+                        resp.Dispose();
+                        resp = await RequestFrom(url, 0);
+                    }
+                    existing = 0;
+                }
+            }
+
+            if (!resp.IsSuccessStatusCode)
+                throw new InvalidOperationException($"Download failed: HTTP {(int)resp.StatusCode}");
+            if (existing == 0)
+                await Emit(writer, "Downloading model", 15, "Starting download");
+
+            await CopyWithProgress(writer, resp, partPath, existing);
         }
+        finally
+        {
+            resp.Dispose();
+        }
+        MoveIntoPlace(partPath, destPath);
+    }
 
-        using var resp = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
-        if (!resp.IsSuccessStatusCode)
-            throw new InvalidOperationException($"Download failed: HTTP {(int)resp.StatusCode}");
-
-        var totalBytes = (resp.Content.Headers.ContentLength ?? 0) + existingBytes;
+    private static async Task CopyWithProgress(
+        ChannelWriter<LlmSetupProgress> writer, HttpResponseMessage resp, string partPath, long existing)
+    {
+        var totalBytes = resp.Content.Headers.ContentLength is { } remaining ? existing + remaining : 0;
         await using var src  = await resp.Content.ReadAsStreamAsync();
-        await using var dest = new FileStream(destPath, existingBytes > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write);
+        await using var dest = new FileStream(
+            partPath, existing > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write);
 
         var buffer      = new byte[65536];
-        long downloaded = existingBytes;
+        long downloaded = existing;
+        long reported   = 0;
         int  read;
 
         while ((read = await src.ReadAsync(buffer)) > 0)
         {
             await dest.WriteAsync(buffer.AsMemory(0, read));
             downloaded += read;
+            // One event per 4 MB; one per read would queue tens of thousands of them.
+            if (downloaded - reported < 4 * 1024 * 1024 && downloaded != totalBytes) continue;
+            reported = downloaded;
             int pct = totalBytes > 0 ? (int)(15 + 70 * downloaded / totalBytes) : 50;
             var detail = totalBytes > 0
                 ? $"{downloaded / (1024 * 1024)} MB / {totalBytes / (1024 * 1024)} MB ({100 * downloaded / totalBytes}%)"
                 : $"{downloaded / (1024 * 1024)} MB downloaded";
             await Emit(writer, "Downloading model", pct, detail);
         }
+
+        if (totalBytes > 0 && downloaded != totalBytes)
+            throw new InvalidOperationException("Download was interrupted. Run setup again to resume it.");
+    }
+
+    private async Task<HttpResponseMessage> RequestFrom(string url, long offset)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, url);
+        if (offset > 0)
+            request.Headers.Range = new RangeHeaderValue(offset, null);
+        return await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+    }
+
+    /// <summary>Full size of the remote file, when the response states it.</summary>
+    private static long? TotalLength(HttpResponseMessage resp) =>
+        resp.Content.Headers.ContentRange?.Length
+        ?? (resp.StatusCode == HttpStatusCode.OK ? resp.Content.Headers.ContentLength : null);
+
+    private static void MoveIntoPlace(string partPath, string destPath)
+    {
+        try { ValidateGguf(partPath); }
+        catch (InvalidDataException)
+        {
+            // Not worth resuming, and keeping it would make every later attempt fail the same way.
+            File.Delete(partPath);
+            throw;
+        }
+        File.Move(partPath, destPath, overwrite: true);
     }
 
     private static void ValidateGguf(string path)
@@ -341,41 +456,23 @@ public sealed class LocalLlmSetupService
 
     // ── Shared helpers ────────────────────────────────────────────────────────
 
-    private static async Task<string> RunProcess(string exe, string args)
+    private async Task<string> RunProcess(string exe, params string[] args)
     {
-        var psi = new ProcessStartInfo(exe, args)
-        {
-            UseShellExecute        = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError  = true,
-        };
-        using var proc = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {exe}");
-        var output = await proc.StandardOutput.ReadToEndAsync();
-        await proc.WaitForExitAsync();
-        if (proc.ExitCode != 0)
-        {
-            var err = await proc.StandardError.ReadToEndAsync();
-            throw new InvalidOperationException($"{exe} exited {proc.ExitCode}: {err}");
-        }
-        return output;
+        var result = await _processes.RunAsync(exe, args);
+        if (result.ExitCode != 0)
+            throw new InvalidOperationException($"{Path.GetFileName(exe)} exited {result.ExitCode}: {LastLine(result.Error)}");
+        return result.Output;
     }
 
     private static Task Emit(ChannelWriter<LlmSetupProgress> writer, string step, int pct, string detail) =>
         writer.WriteAsync(new LlmSetupProgress(step, pct, detail, false, false, null)).AsTask();
 
-    private string GetModel(string provider)
-    {
-        if (_settings.ProviderConfigs.TryGetValue(provider, out var cfg) && !string.IsNullOrWhiteSpace(cfg.Model))
-            return cfg.Model;
-        return provider.Equals("Ollama", StringComparison.OrdinalIgnoreCase) ? "gemma3" : "";
-    }
+    private string GetModel(string provider) =>
+        _settings.ProviderConfigs.TryGetValue(provider, out var cfg) ? cfg.Model.OrDefault("gemma3") : "gemma3";
 
-    private string GetBaseUrl(string provider)
-    {
-        if (_settings.ProviderConfigs.TryGetValue(provider, out var cfg) && !string.IsNullOrWhiteSpace(cfg.BaseUrl))
-            return cfg.BaseUrl;
-        return "http://localhost:11434";
-    }
+    private string GetBaseUrl(string provider) =>
+        (_settings.ProviderConfigs.TryGetValue(provider, out var cfg) ? cfg.BaseUrl : null)
+            .OrDefault("http://localhost:11434").TrimEnd('/');
 }
 
 /// <summary>One progress event emitted during a local LLM setup flow.</summary>

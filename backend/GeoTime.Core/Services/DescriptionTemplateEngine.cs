@@ -81,7 +81,7 @@ public static class DescriptionTemplateEngine
                 $"construction over {ctx.SimAgeDescription}, producing a low-angle topographic " +
                 $"dome underlain by dense, mafic lower crust.",
             _ => // fold-belt (default)
-                $"The {name} orogen records a Himalayan-style continental collision" +
+                $"The {name} orogen records a continent-on-continent collision" +
                 (ctx.CollidingPlate != null ? $" between the {ctx.CurrentPlate?.Id.ToString()} and {ctx.CollidingPlate.Id.ToString()} plates" : "") +
                 $". Crustal shortening over {ctx.SimAgeDescription} stacked thrust sheets " +
                 $"into a fold-and-thrust belt, thickening the crust to isostatically support " +
@@ -93,9 +93,9 @@ public static class DescriptionTemplateEngine
         // Paragraph 2: lithology and stratigraphy
         var rock = ctx.Cell.RockType;
         paras.Add(
-            $"The exposed lithology at this sampling point is {RockTypeLabel((int)rock)}, representative " +
-            $"of the {(ctx.Cell.RockAge > 100 ? "ancient" : "younger")} " +
-            $"{ctx.Cell.RockAge:F0}-Ma basement of the range. " +
+            $"The exposed lithology at this sampling point is {RockTypeLabel(rock)}, representative " +
+            $"of the {(ctx.RockAgeMyr > 100 ? "ancient" : "younger")} " +
+            $"{ctx.RockAgeMyr:F0}-million-year-old basement of the range. " +
             $"Crustal thickness reaches {ctx.Cell.CrustThickness:F1} km, consistent with a " +
             $"thickened orogenic root. Deformation fabrics include axial planar cleavage in " +
             $"metasedimentary units and ductile shear zones at mid-crustal depths."
@@ -168,8 +168,8 @@ public static class DescriptionTemplateEngine
 
         // Paragraph 2: lithology
         paras.Add(
-            $"The valley floor is incised into {RockTypeLabel((int)ctx.Cell.RockType)}, " +
-            $"exposing {ctx.Cell.RockAge:F0}-Ma basement rocks in river-cut gorges. " +
+            $"The valley floor is incised into {RockTypeLabel(ctx.Cell.RockType)}, " +
+            $"exposing {ctx.RockAgeMyr:F0}-million-year-old basement rocks in river-cut gorges. " +
             $"Crustal thickness of {ctx.Cell.CrustThickness:F1} km and the absence of active " +
             $"subduction in the immediate vicinity suggests the floodplain is underlain by " +
             $"stable continental lithosphere."
@@ -231,8 +231,8 @@ public static class DescriptionTemplateEngine
         );
 
         paras.Add(
-            $"The abyssal plain is underlain by {RockTypeLabel((int)ctx.Cell.RockType)} " +
-            $"of approximate age {ctx.Cell.RockAge:F0} Ma. " +
+            $"The abyssal plain is underlain by {RockTypeLabel(ctx.Cell.RockType)} " +
+            $"roughly {ctx.RockAgeMyr:F0} million years old. " +
             $"Pelagic sedimentation has draped the basement with carbonate oozes above the CCD " +
             $"and siliceous muds below. Crustal thickness of {ctx.Cell.CrustThickness:F1} km " +
             $"is typical of oceanic lithosphere at this crustal age."
@@ -275,19 +275,48 @@ public static class DescriptionTemplateEngine
     {
         var paras = new List<string>();
 
-        paras.Add(
-            $"{name} is an ancient crustal fragment that cratonised approximately {ctx.Cell.RockAge:F0} Ma. " +
-            $"Its stable shield nucleus, underlain by thick ({ctx.Cell.CrustThickness:F1} km) " +
-            $"lithospheric keel, has survived multiple supercontinent assemblies and dispersals " +
-            $"over {ctx.SimAgeDescription}. Active orogenic belts along its margins record " +
-            $"ongoing plate convergence at {ctx.ConvergenceRateCmPerYear:F1} cm/yr."
-        );
+        if (ctx.IsCratonCore)
+        {
+            paras.Add(
+                $"{name} exposes a cratonic shield nucleus with {ctx.RockAgeMyr:F0}-million-year-old basement " +
+                $"underlain by thick ({ctx.Cell.CrustThickness:F1} km) lithospheric keel. " +
+                $"This plate-interior core lies far from active margins and has remained " +
+                $"tectonically stable over {ctx.SimAgeDescription}."
+            );
+        }
+        else if (ctx.IsOrogenMargin)
+        {
+            paras.Add(
+                $"{name} lies along an active orogenic margin where elevated crust " +
+                $"({ctx.Cell.Height:F0} m) records collisional thickening at the plate boundary, " +
+                $"approximately {ctx.DistanceToPlateMarginKm:F0} km from the nearest margin. " +
+                $"Convergence proceeds at {ctx.ConvergenceRateCmPerYear:F1} cm/yr."
+            );
+        }
+        else
+        {
+            paras.Add(
+                $"{name} is an ancient crustal fragment that cratonised approximately {ctx.RockAgeMyr:F0} million years ago. " +
+                $"Its stable shield nucleus, underlain by thick ({ctx.Cell.CrustThickness:F1} km) " +
+                $"lithospheric keel, has survived multiple supercontinent assemblies and dispersals " +
+                $"over {ctx.SimAgeDescription}. Active orogenic belts along its margins record " +
+                $"ongoing plate convergence at {ctx.ConvergenceRateCmPerYear:F1} cm/yr."
+            );
+        }
 
         paras.Add(
-            $"Exposed basement rocks at this sampling point are {RockTypeLabel((int)ctx.Cell.RockType)}, " +
-            $"representative of the {ctx.Cell.RockAge:F0}-Ma continental crust. " +
-            $"Multiple generations of deformation fabrics overprint the shield, recording " +
-            $"successive collisional orogenies that welded terranes onto the cratonic margin."
+            ctx.IsCratonCore
+                ? $"Exposed basement rocks are {RockTypeLabel(ctx.Cell.RockType)}, typical of " +
+                  $"a deeply eroded craton where deformation localized in surrounding mobile belts " +
+                  $"rather than the shield interior."
+                : ctx.IsOrogenMargin
+                    ? $"Deformation fabrics at this margin sample {RockTypeLabel(ctx.Cell.RockType)} " +
+                      $"from {ctx.RockAgeMyr:F0}-million-year-old crust, overprinted by fold-and-thrust structures " +
+                      $"and metamorphic recrystallization during plate convergence."
+                    : $"Exposed basement rocks at this sampling point are {RockTypeLabel(ctx.Cell.RockType)}, " +
+                      $"representative of the {ctx.RockAgeMyr:F0}-million-year-old continental crust. " +
+                      $"Multiple generations of deformation fabrics overprint the shield, recording " +
+                      $"successive collisional orogenies that welded terranes onto the cratonic margin."
         );
 
         paras.Add(
@@ -335,7 +364,7 @@ public static class DescriptionTemplateEngine
         );
 
         paras.Add(
-            $"The impact melt sheet, now crystallised as {RockTypeLabel((int)ctx.Cell.RockType)}, " +
+            $"The impact melt sheet, now crystallised as {RockTypeLabel(ctx.Cell.RockType)}, " +
             $"preserves planar deformation features, shocked quartz, and suevite breccia " +
             $"that fingerprint the hypershock pressure environment. " +
             $"Crustal thickness here ({ctx.Cell.CrustThickness:F1} km) is reduced relative to " +
@@ -364,7 +393,7 @@ public static class DescriptionTemplateEngine
             $"The {ctx.BiomeType.ToLower()} vegetation of the basin floor grades into more " +
             $"xeric assemblages on the rim, where thin soils over impact breccia limit water retention. " +
             $"The unique geochemical substrate — metal-enriched impact melt rocks — may support " +
-            $"adapted flora analogous to Earth's serpentinite barrens."
+            $"a specialised flora adapted to toxic soils."
         );
 
         return paras;
@@ -385,8 +414,8 @@ public static class DescriptionTemplateEngine
         );
 
         paras.Add(
-            $"The surface lithology at this point is {RockTypeLabel((int)ctx.Cell.RockType)}, " +
-            $"approximately {ctx.Cell.RockAge:F0} Ma old, resting on a crustal column " +
+            $"The surface lithology at this point is {RockTypeLabel(ctx.Cell.RockType)}, " +
+            $"approximately {ctx.RockAgeMyr:F0} million years old, resting on a crustal column " +
             $"{ctx.Cell.CrustThickness:F1} km thick. " +
             $"The rock record preserves a conformable sedimentary succession interrupted by " +
             $"unconformities that correlate with major tectonic events."
@@ -463,9 +492,10 @@ public static class DescriptionTemplateEngine
         sb.Append($"The biographical record of {name} spans {ctx.PrimaryFeatureHistory.Count} catalogued events: ");
         foreach (var snap in ctx.PrimaryFeatureHistory.Take(6))
         {
-            sb.Append($"at tick {snap.SimTickCreated}, ");
-            if (!string.IsNullOrWhiteSpace(snap.SplitFromId ?? snap.MergedIntoId ?? "—"))
-                sb.Append($"{snap.SplitFromId ?? snap.MergedIntoId ?? "—".ToLower()} ({snap.Name}); ");
+            var change = snap.SplitFromId != null ? $"split from {snap.SplitFromId}"
+                       : snap.MergedIntoId != null ? $"merged into {snap.MergedIntoId}"
+                       : snap.Status.ToString().ToLowerInvariant();
+            sb.Append($"at tick {snap.SimTickCreated}, {change} ({snap.Name}); ");
         }
         sb.Append("among other transitions. This long evolutionary history makes it one of the more " +
                   "dynamically significant features in the planetary geological record.");
@@ -488,23 +518,13 @@ public static class DescriptionTemplateEngine
                $"reference point for understanding the geological history of this world.";
     }
 
-    private static string RockTypeLabel(int rockType) => rockType switch
+    /// <summary>Plain name of a rock type: SED_OIL_SHALE becomes "oil shale".</summary>
+    private static string RockTypeLabel(RockType rockType)
     {
-        0  => "basalt",
-        1  => "granite",
-        2  => "sandstone",
-        3  => "limestone",
-        4  => "shale",
-        5  => "quartzite",
-        6  => "schist",
-        7  => "gneiss",
-        8  => "rhyolite",
-        9  => "andesite",
-        10 => "obsidian",
-        11 => "peridotite",
-        12 => "dolomite",
-        13 => "coal",
-        14 => "oil shale",
-        _  => $"rock type {rockType}",
-    };
+        var name = rockType.ToString();
+        var prefixEnd = name.IndexOf('_');
+        return prefixEnd < 0
+            ? $"rock type {name}"
+            : name[(prefixEnd + 1)..].Replace('_', ' ').ToLowerInvariant();
+    }
 }

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using GeoTime.Core.Models;
 
 namespace GeoTime.Core.Engines;
@@ -12,98 +11,184 @@ public sealed class StratigraphyStack
 {
     public const int MAX_LAYERS_PER_CELL = 64;
     private const int STRIPE_COUNT = 256;
-    private ConcurrentDictionary<int, List<StratigraphicLayer>> _stacks = new();
+
+    /// <summary>Columns indexed by cell; null where nothing was ever deposited.</summary>
+    private List<StratigraphicLayer>?[] _stacks = [];
     private readonly Lock[] _stripeLocks = Enumerable.Range(0, STRIPE_COUNT)
         .Select(_ => new Lock()).ToArray();
+    private readonly Lock _resizeLock = new();
 
     private Lock GetStripeLock(int cellIndex) => _stripeLocks[cellIndex & (STRIPE_COUNT - 1)];
 
+    /// <summary>
+    /// Make room for <paramref name="cellCount"/> columns up front so engine writes never resize.
+    /// </summary>
+    public void EnsureCapacity(int cellCount)
+    {
+        if (Volatile.Read(ref _stacks).Length >= cellCount) return;
+        lock (_resizeLock)
+        {
+            if (_stacks.Length >= cellCount) return;
+            // Hold every stripe while copying so no concurrent writer can touch the old array.
+            foreach (var l in _stripeLocks) l.Enter();
+            try
+            {
+                var grown = new List<StratigraphicLayer>?[Math.Max(cellCount, _stacks.Length * 2)];
+                Array.Copy(_stacks, grown, _stacks.Length);
+                Volatile.Write(ref _stacks, grown);
+            }
+            finally
+            {
+                foreach (var l in _stripeLocks) l.Exit();
+            }
+        }
+    }
+
+    /// <summary>Column at a cell. Only call while holding the cell's stripe lock.</summary>
+    private List<StratigraphicLayer>? Column(int cellIndex)
+        => cellIndex < _stacks.Length ? _stacks[cellIndex] : null;
+
+    /// <summary>A copy of the layer list at a cell (oldest first), safe to enumerate during a tick.</summary>
     public IReadOnlyList<StratigraphicLayer> GetLayers(int cellIndex)
     {
         lock (GetStripeLock(cellIndex))
-        {
-            return _stacks.TryGetValue(cellIndex, out var s) ? s : Array.Empty<StratigraphicLayer>();
-        }
+            return Column(cellIndex)?.ToArray() ?? [];
+    }
+
+    /// <summary>
+    /// Run <paramref name="action"/> on the live column without copying it, for per-cell work in
+    /// engine loops. The list is empty where nothing was deposited; do not keep a reference to it.
+    /// </summary>
+    internal TResult Access<TArg, TResult>(
+        int cellIndex, TArg arg, Func<List<StratigraphicLayer>, TArg, TResult> action)
+    {
+        lock (GetStripeLock(cellIndex))
+            return action(Column(cellIndex) ?? [], arg);
     }
 
     public StratigraphicLayer? GetTopLayer(int cellIndex)
     {
         lock (GetStripeLock(cellIndex))
-        {
-            if (_stacks.TryGetValue(cellIndex, out var s) && s.Count > 0)
-                return s[^1];
-            return null;
-        }
+            return Column(cellIndex) is { Count: > 0 } s ? s[^1] : null;
     }
 
     public double GetTotalThickness(int cellIndex)
     {
         lock (GetStripeLock(cellIndex))
         {
-            if (!_stacks.TryGetValue(cellIndex, out var s)) return 0;
-            return s.Sum(l => l.Thickness);
+            var total = 0.0;
+            if (Column(cellIndex) is { } s)
+                foreach (var l in s) total += l.Thickness;
+            return total;
+        }
+    }
+
+    /// <summary>Total thickness of the layers of one event type at a cell, without copying the column.</summary>
+    public double GetEventThickness(int cellIndex, LayerEventType eventType)
+    {
+        lock (GetStripeLock(cellIndex))
+        {
+            var total = 0.0;
+            if (Column(cellIndex) is { } s)
+                foreach (var l in s)
+                    if (l.EventType == eventType) total += l.Thickness;
+            return total;
         }
     }
 
     public void PushLayer(int cellIndex, StratigraphicLayer layer)
     {
+        EnsureCapacity(cellIndex + 1);
         lock (GetStripeLock(cellIndex))
         {
-            if (!_stacks.TryGetValue(cellIndex, out var stack))
-            {
-                stack = [];
-                _stacks[cellIndex] = stack;
-            }
+            var stack = _stacks[cellIndex] ??= [];
             stack.Add(layer.Clone());
-            while (stack.Count > MAX_LAYERS_PER_CELL)
-            {
-                var bottom = stack[0];
-                stack.RemoveAt(0);
-                if (stack.Count > 0) stack[0].Thickness += bottom.Thickness;
-            }
+            EnforceBudget(stack);
         }
     }
 
-    public void InitializeBasement(int cellIndex, bool isOceanic, double ageDeposited)
+    /// <summary>
+    /// Add a layer, or thicken the top layer when it is the same material laid down within
+    /// <paramref name="mergeWindowMa"/>. Keeps steady deposition from using up the layer budget.
+    /// </summary>
+    public void PushOrMerge(int cellIndex, StratigraphicLayer layer, double mergeWindowMa)
     {
+        EnsureCapacity(cellIndex + 1);
         lock (GetStripeLock(cellIndex))
         {
-            var stack = new List<StratigraphicLayer>();
-            if (isOceanic)
+            var stack = _stacks[cellIndex] ??= [];
+            if (stack.Count > 0)
             {
-                stack.Add(new StratigraphicLayer
+                var top = stack[^1];
+                if (top.RockType == layer.RockType && top.EventType == layer.EventType
+                    && top.IsGlobal == layer.IsGlobal
+                    && Math.Abs(layer.AgeDeposited - top.AgeDeposited) <= mergeWindowMa)
                 {
-                    RockType = RockType.IGN_GABBRO, AgeDeposited = ageDeposited,
-                    Thickness = 4000, Deformation = DeformationType.UNDEFORMED,
-                });
-                stack.Add(new StratigraphicLayer
-                {
-                    RockType = RockType.IGN_PILLOW_BASALT, AgeDeposited = ageDeposited,
-                    Thickness = 3000, Deformation = DeformationType.UNDEFORMED,
-                });
+                    top.Thickness += layer.Thickness;
+                    return;
+                }
             }
-            else
-            {
-                stack.Add(new StratigraphicLayer
-                {
-                    RockType = RockType.MET_GNEISS, AgeDeposited = ageDeposited,
-                    Thickness = 15000, Deformation = DeformationType.METAMORPHOSED,
-                });
-                stack.Add(new StratigraphicLayer
-                {
-                    RockType = RockType.IGN_GRANITE, AgeDeposited = ageDeposited,
-                    Thickness = 20000, Deformation = DeformationType.UNDEFORMED,
-                });
-            }
-            _stacks[cellIndex] = stack;
+            stack.Add(layer.Clone());
+            EnforceBudget(stack);
         }
+    }
+
+    /// <summary>
+    /// Over budget, fold the thinnest buried layer into the one beneath it. The basement and the
+    /// newest layer survive, so a column keeps its long history at lower resolution.
+    /// </summary>
+    private static void EnforceBudget(List<StratigraphicLayer> stack)
+    {
+        while (stack.Count > MAX_LAYERS_PER_CELL)
+        {
+            var thinnest = 1;
+            for (var i = 2; i < stack.Count - 1; i++)
+                if (stack[i].Thickness < stack[thinnest].Thickness) thinnest = i;
+            stack[thinnest - 1].Thickness += stack[thinnest].Thickness;
+            stack.RemoveAt(thinnest);
+        }
+    }
+
+    private static List<StratigraphicLayer> CreateBasement(bool isOceanic, double ageDeposited) => isOceanic
+        ?
+        [
+            new StratigraphicLayer
+            {
+                RockType = RockType.IGN_GABBRO, AgeDeposited = ageDeposited,
+                Thickness = 4000, Deformation = DeformationType.UNDEFORMED,
+            },
+            new StratigraphicLayer
+            {
+                RockType = RockType.IGN_PILLOW_BASALT, AgeDeposited = ageDeposited,
+                Thickness = 3000, Deformation = DeformationType.UNDEFORMED,
+            },
+        ]
+        :
+        [
+            new StratigraphicLayer
+            {
+                RockType = RockType.MET_GNEISS, AgeDeposited = ageDeposited,
+                Thickness = 15000, Deformation = DeformationType.METAMORPHOSED,
+            },
+            new StratigraphicLayer
+            {
+                RockType = RockType.IGN_GRANITE, AgeDeposited = ageDeposited,
+                Thickness = 20000, Deformation = DeformationType.UNDEFORMED,
+            },
+        ];
+
+    public void InitializeBasement(int cellIndex, bool isOceanic, double ageDeposited)
+    {
+        EnsureCapacity(cellIndex + 1);
+        lock (GetStripeLock(cellIndex))
+            _stacks[cellIndex] = CreateBasement(isOceanic, ageDeposited);
     }
 
     public void ApplyDeformation(int cellIndex, double dipDelta, double direction, DeformationType type)
     {
         lock (GetStripeLock(cellIndex))
         {
-            if (!_stacks.TryGetValue(cellIndex, out var stack)) return;
+            if (Column(cellIndex) is not { } stack) return;
             foreach (var layer in stack)
             {
                 layer.DipAngle = Math.Clamp(layer.DipAngle + dipDelta, 0, 90);
@@ -117,7 +202,7 @@ public sealed class StratigraphyStack
     {
         lock (GetStripeLock(cellIndex))
         {
-            if (!_stacks.TryGetValue(cellIndex, out var stack) || stack.Count == 0) return 0;
+            if (Column(cellIndex) is not { Count: > 0 } stack) return 0;
             double remaining = thickness, eroded = 0;
             while (remaining > 0 && stack.Count > 0)
             {
@@ -140,71 +225,43 @@ public sealed class StratigraphyStack
     }
 
     /// <summary>
-    /// Remap stratigraphy columns after plate advection.
-    /// <paramref name="mapping"/> maps source cell index → destination cell index.
-    /// Columns that map to the same destination are merged (layers concatenated).
-    /// Gap cells (hitCount == 0) get a fresh oceanic basement.
-    /// Uses a write-lock pattern: builds the new dictionary, then swaps atomically.
+    /// Rebuild all columns after plate advection. <paramref name="sourceOf"/> gives, for each
+    /// destination cell, the cell its rock came from, or −1 for a rift gap that receives fresh
+    /// oceanic basement. Columns are moved, not copied, unless two cells share a source.
     /// </summary>
-    public void RemapColumns(int[] mapping, int cellCount, int[] hitCount, double timeMa)
+    public void RemapFromSources(int[] sourceOf, double timeMa)
     {
-        var newStacks = new ConcurrentDictionary<int, List<StratigraphicLayer>>();
-
-        for (var src = 0; src < cellCount; src++)
+        EnsureCapacity(sourceOf.Length);
+        var old = _stacks;
+        var next = new List<StratigraphicLayer>?[old.Length];
+        var taken = new bool[old.Length];
+        for (var dest = 0; dest < sourceOf.Length; dest++)
         {
-            List<StratigraphicLayer> snapshot;
-            lock (GetStripeLock(src))
+            var src = sourceOf[dest];
+            if (src < 0)
             {
-                if (!_stacks.TryGetValue(src, out var srcStack) || srcStack.Count == 0)
-                    continue;
-                // Snapshot under lock to prevent concurrent modification.
-                snapshot = srcStack.Select(l => l.Clone()).ToList();
+                next[dest] = CreateBasement(isOceanic: true, timeMa);
+                continue;
             }
-
-            var dest = mapping[src];
-            var destStack = newStacks.GetOrAdd(dest, _ => new List<StratigraphicLayer>(snapshot.Count));
-
-            lock (GetStripeLock(dest))
+            var column = old[src];
+            if (column == null) continue;
+            if (taken[src])
             {
-                destStack.AddRange(snapshot);
-
-                // Enforce budget.
-                while (destStack.Count > MAX_LAYERS_PER_CELL)
-                {
-                    var bottom = destStack[0];
-                    destStack.RemoveAt(0);
-                    if (destStack.Count > 0) destStack[0].Thickness += bottom.Thickness;
-                }
+                var copy = new List<StratigraphicLayer>(column.Count);
+                foreach (var l in column) copy.Add(l.Clone());
+                column = copy;
             }
+            taken[src] = true;
+            next[dest] = column;
         }
-
-        // Fill gap cells with fresh oceanic basement.
-        for (var i = 0; i < cellCount; i++)
-        {
-            if (hitCount[i] > 0) continue;
-            newStacks[i] =
-            [
-                new StratigraphicLayer
-                {
-                    RockType = RockType.IGN_GABBRO, AgeDeposited = timeMa,
-                    Thickness = 4000, Deformation = DeformationType.UNDEFORMED,
-                },
-                new StratigraphicLayer
-                {
-                    RockType = RockType.IGN_PILLOW_BASALT, AgeDeposited = timeMa,
-                    Thickness = 3000, Deformation = DeformationType.UNDEFORMED,
-                },
-            ];
-        }
-
-        // Atomic swap: replace the entire dictionary reference.
-        Interlocked.Exchange(ref _stacks, newStacks);
+        Volatile.Write(ref _stacks, next);
     }
 
-    public int Size => _stacks.Count;
+    /// <summary>Replace every column, e.g. when a snapshot is restored.</summary>
+    public void ReplaceAll(List<StratigraphicLayer>?[] columns) => Volatile.Write(ref _stacks, columns);
 
-    public void Clear()
-    {
-        _stacks.Clear();
-    }
+    /// <summary>Number of cells that have a column.</summary>
+    public int Size => _stacks.Count(s => s != null);
+
+    public void Clear() => Volatile.Write(ref _stacks, new List<StratigraphicLayer>?[_stacks.Length]);
 }

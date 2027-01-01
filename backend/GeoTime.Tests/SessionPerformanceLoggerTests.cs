@@ -37,6 +37,9 @@ public class SessionPerformanceLoggerTests
             using var startDoc = JsonDocument.Parse(lines[0]);
             Assert.Equal("session_start", startDoc.RootElement.GetProperty("event").GetString());
 
+            using var endDoc = JsonDocument.Parse(lines[^1]);
+            Assert.Equal("session_end", endDoc.RootElement.GetProperty("event").GetString());
+
             using var eventDoc = JsonDocument.Parse(lines[^2]);
             Assert.Equal("test_event", eventDoc.RootElement.GetProperty("event").GetString());
             Assert.Equal(42, eventDoc.RootElement.GetProperty("data").GetProperty("value").GetInt32());
@@ -45,6 +48,43 @@ public class SessionPerformanceLoggerTests
         {
             if (Directory.Exists(tempDir))
                 Directory.Delete(tempDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SessionPerformanceLogger_ManyHostsAndThreads_GetOwnFilesAndWholeLines()
+    {
+        var tempDir = Directory.CreateTempSubdirectory("geotime-perf-").FullName;
+        try
+        {
+            var config = new ConfigurationBuilder()
+                .AddInMemoryCollection(new Dictionary<string, string?> { ["GeoTime:PerfLogDirectory"] = tempDir })
+                .Build();
+            var env = new TestWebHostEnvironment { ContentRootPath = tempDir };
+
+            var loggers = Enumerable.Range(0, 5).Select(_ => new SessionPerformanceLogger(env, config)).ToList();
+            await Task.WhenAll(loggers.SelectMany(logger => Enumerable.Range(0, 50).Select(i => Task.Run(() =>
+            {
+                logger.Write("event", "backend", new { i });
+                if (i == 40) logger.Dispose(); // writes racing with or after Dispose are ignored
+            }))));
+            loggers.ForEach(l => l.Dispose());
+
+            Assert.Equal(5, loggers.Select(l => l.LogPath).Distinct().Count());
+            foreach (var logger in loggers)
+            {
+                var events = File.ReadAllLines(logger.LogPath).Select(line =>
+                {
+                    using var doc = JsonDocument.Parse(line);
+                    return doc.RootElement.GetProperty("event").GetString();
+                }).ToList();
+                Assert.Equal("session_end", events[^1]);
+                Assert.Single(events, "session_end");
+            }
+        }
+        finally
+        {
+            Directory.Delete(tempDir, recursive: true);
         }
     }
 

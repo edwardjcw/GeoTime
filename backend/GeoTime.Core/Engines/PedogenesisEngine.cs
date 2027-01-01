@@ -49,27 +49,49 @@ public sealed class PedogenesisEngine(int gridSize)
         return BASE_SOIL_RATE * tf * pf * hf;
     }
 
+    /// <summary>
+    /// The rock that the soil forms from: the first layer beneath the loose weathering products,
+    /// which would otherwise hide the bedrock almost everywhere.
+    /// </summary>
+    private static RockType ParentRock(IReadOnlyList<StratigraphicLayer> layers)
+    {
+        for (var k = layers.Count - 1; k >= 0; k--)
+            if (layers[k].RockType is not (RockType.SED_REGOLITH or RockType.SED_LATERITE or RockType.SED_CALICHE))
+                return layers[k].RockType;
+        return layers.Count > 0 ? layers[^1].RockType : RockType.IGN_GRANITE;
+    }
+
     public PedogenesisResult Tick(double timeMa, double deltaMa, SimulationState state, StratigraphyStack strat)
     {
-        var cc = gridSize * gridSize;
         int formed = 0, classified = 0;
-        for (var i = 0; i < cc; i++)
+        Parallel.For(0, gridSize, row =>
         {
-            if (state.HeightMap[i] <= 0) continue;
-            double temp = state.TemperatureMap[i], precip = state.PrecipitationMap[i];
-            var top = strat.GetTopLayer(i);
-            var parent = top?.RockType ?? RockType.IGN_GRANITE;
-            var rate = SoilFormationRate(temp, precip, parent);
-            if (rate <= 0) continue;
-            var newDepth = Math.Min(MAX_SOIL_DEPTH, state.SoilDepthMap[i] + rate * deltaMa);
-            state.SoilDepthMap[i] = (float)newDepth;
-            formed++;
-            var order = ClassifySoil(temp, precip, parent, newDepth, state.HeightMap[i]);
-            state.SoilTypeMap[i] = (byte)order;
-            if (order == SoilOrder.NONE) continue;
-            classified++;
-            top?.SoilHorizon = order;
-        }
+            int rowFormed = 0, rowClassified = 0;
+            for (var i = row * gridSize; i < (row + 1) * gridSize; i++)
+            {
+                if (state.HeightMap[i] <= 0)
+                {
+                    // Drowned soil is no longer soil.
+                    state.SoilDepthMap[i] = 0;
+                    state.SoilTypeMap[i] = (byte)SoilOrder.NONE;
+                    continue;
+                }
+                double temp = state.TemperatureMap[i], precip = state.PrecipitationMap[i];
+                var parent = strat.Access(i, 0, static (layers, _) => ParentRock(layers));
+                var rate = SoilFormationRate(temp, precip, parent);
+                if (rate <= 0) continue;
+                var newDepth = Math.Min(MAX_SOIL_DEPTH, state.SoilDepthMap[i] + rate * deltaMa);
+                state.SoilDepthMap[i] = (float)newDepth;
+                rowFormed++;
+                var order = ClassifySoil(temp, precip, parent, newDepth, state.HeightMap[i]);
+                state.SoilTypeMap[i] = (byte)order;
+                if (order == SoilOrder.NONE) continue;
+                rowClassified++;
+                strat.GetTopLayer(i)?.SoilHorizon = order;
+            }
+            Interlocked.Add(ref formed, rowFormed);
+            Interlocked.Add(ref classified, rowClassified);
+        });
         return new PedogenesisResult { CellsFormed = formed, ClassifiedCells = classified };
     }
 }

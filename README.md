@@ -25,7 +25,7 @@ GeoTime uses a client-server architecture where all computation-heavy simulation
 - **Plate Tectonics**: Voronoi-based plates with Euler rotation, convergent/divergent/transform boundaries, subduction, continental collision, rift valleys
 - **Volcanism**: Stratovolcanoes, shield volcanoes, submarine volcanism with eruption scaling
 - **Stratigraphy**: Per-cell 64-layer geological stacks recording rock type, age, and deformation
-- **Surface Processes**: D∞ fluvial erosion, glacial erosion with ELA, aeolian/chemical weathering, USDA soil orders
+- **Surface Processes**: D4 stream-power fluvial erosion, glacial erosion with ELA, aeolian/chemical weathering, USDA soil orders
 - **Climate System**: 3-cell atmospheric circulation, Milankovitch cycles, greenhouse forcing, ice-albedo feedback
 - **Weather**: Frontal systems, tropical cyclones, orographic precipitation, 10 cloud genera
 - **Vegetation**: Miami Model NPP, biomass accumulation, stochastic forest fires, albedo feedback
@@ -34,6 +34,10 @@ GeoTime uses a client-server architecture where all computation-heavy simulation
 - **Geological Descriptions**: Context-backed descriptions with streaming-first UI and batch fallback
 - **Performance**: Adaptive tick rate, deterministic seeded PRNG, CPU/GPU compute paths
 - **UI**: Globe viewport, collapsible sidebar, layer overlays, geological timeline, inspect panel, URL seed sharing
+
+## Research
+
+- [Landmasses and plate boundaries](docs/research-landmass-plate-boundaries.md) — geological background for epoch-aware plate tectonics, proto-lithosphere labeling, and landmass–plate coupling (Plate–Landmass Realism P1–P8).
 
 ## Getting Started
 
@@ -47,12 +51,30 @@ dotnet run --project GeoTime.Api   # Starts API server on http://localhost:5000
 dotnet test "GeoTime.Tests/GeoTime.Tests.csproj"  # Run backend tests
 ```
 
+The tests run on the CPU and keep their settings and logs in a temporary folder, so they never touch your own LLM settings or start Ollama. Set `GEOTIME_COMPUTE=auto` to run them on the GPU.
+
 Optional GPU diagnostic:
 
 ```bash
 cd backend
 dotnet run --project GeoTime.Diagnostic
 ```
+
+### Configuration
+
+| Environment variable | Configuration key | Purpose |
+|---|---|---|
+| `GEOTIME_COMPUTE` | | `cpu` never loads a GPU driver; anything else picks the best device |
+| `GEOTIME_LLM_SETTINGS_PATH` | `GeoTime:LlmSettingsPath` | LLM settings file (default `%APPDATA%/GeoTime/llm-settings.json`) |
+| `GEOTIME_PERF_LOG_DIR` | `GeoTime:PerfLogDirectory` | Performance log directory |
+| | `GeoTime:AllowedOrigins` | Extra web origins that may call the API |
+| | `AllowedHosts` | Host names the API answers to |
+
+By default the API only accepts requests addressed to this computer and web pages served from it. To use it from another device, set `AllowedHosts`, and `GeoTime:AllowedOrigins` if the page is served from somewhere else.
+
+On Windows, saved LLM API keys are encrypted for your user account. A key that an older version saved as plain text is encrypted the first time this version starts; older versions cannot read it after that.
+
+One `POST /api/simulation/advance` call moves at most 100 Ma. Larger values are reduced, and the response reports the step that was used.
 
 ### Performance session logs
 
@@ -83,11 +105,12 @@ rg '"event":"simulation_advance"' backend/GeoTime.Api/logs/*.jsonl
 npm install
 npm run dev        # Start dev server (connects to backend at localhost:5000)
 npm run build      # Production build (tsc + vite)
+npm run typecheck  # Type-check the app and the E2E tests
 npm run test       # Run unit tests (Vitest)
 npx playwright test --reporter=list  # Run E2E tests (Playwright)
 ```
 
-Playwright is configured to start the backend API and frontend preview on `127.0.0.1` for E2E runs.
+Playwright is configured to start the backend API and frontend preview on `127.0.0.1` for E2E runs. To run several copies at once, build the API first, then give each copy its own `GEOTIME_E2E_API_PORT` and `GEOTIME_E2E_WEB_PORT` and set `GEOTIME_E2E_NO_BUILD=1`.
 
 Set the backend URL via environment variable if needed:
 ```bash
@@ -117,7 +140,7 @@ The `unreal/GeoTimeUE/` directory contains an Unreal Engine 5 project that conne
    - The plugin fetches terrain and camera state from the backend at `http://localhost:5000`
 4. Key API endpoints used by the UE plugin:
    - `GET /api/unreal/terrain-meta` — terrain dimensions and scale
-   - `GET /api/unreal/heightmap-raw` — raw 16-bit heightmap bytes
+   - `GET /api/unreal/heightmap-raw` — raw 32-bit float heights in metres
    - `GET /api/unreal/terrain-tile/{x}/{y}/{lod}` — streamed terrain tiles
    - `GET /api/unreal/camera` — camera position/orientation
    - `PUT /api/unreal/camera` — update camera state (auto-sets mode: `firstperson` < 0.1 km altitude, `orbit` otherwise)
@@ -131,7 +154,7 @@ The `unreal/GeoTimeUE/` directory contains an Unreal Engine 5 project that conne
 - `GeoTime.Core/Engines/` — All geological simulation engines (tectonic, erosion, glacial, weathering, pedogenesis, climate, weather, vegetation, biomatter, cross-section)
 - `GeoTime.Core/SimulationOrchestrator.cs` — Top-level simulation manager
 - `GeoTime.Api/Program.cs` — REST API endpoints
-- `GeoTime.Tests/` — xUnit backend tests (412 passing in latest full proof)
+- `GeoTime.Tests/` — xUnit backend tests
 - `GeoTime.Diagnostic/` — optional console utility for GPU compute mode/device diagnostics
 
 ### Frontend (`src/`)
@@ -139,8 +162,8 @@ The `unreal/GeoTimeUE/` directory contains an Unreal Engine 5 project that conne
 - `src/shared/types.ts` — Shared TypeScript type definitions
 - `src/render/` — Three.js globe renderer, icosphere mesh, cross-section Canvas 2D renderer
 - `src/ui/` — DOM-based app shell with HUD, sidebar, inspect panel, timeline
-- `tests/` — Vitest unit tests (430 passing in latest full proof)
-- `e2e/` — Playwright browser tests (102 passing in latest full proof)
+- `tests/` — Vitest unit tests
+- `e2e/` — Playwright browser tests
 
 ## API Reference
 

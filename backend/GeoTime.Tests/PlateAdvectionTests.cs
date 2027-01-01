@@ -291,7 +291,7 @@ public class PlateAdvectionTests
     }
 
     [Fact]
-    public void RemapColumns_MovesStratigraphyToNewPositions()
+    public void Remap_MovesStratigraphyToNewPositions()
     {
         var stack = new StratigraphyStack();
         var cc = 4; // 4 cells
@@ -300,34 +300,29 @@ public class PlateAdvectionTests
         stack.InitializeBasement(0, false, 1000);
         stack.InitializeBasement(1, true, 500);
 
-        // Mapping: cell 0 → cell 2, cell 1 → cell 3
-        var mapping = new int[] { 2, 3, 0, 1 };
-        var hitCount = new int[] { 1, 1, 1, 1 };
-
-        stack.RemapColumns(mapping, cc, hitCount, 100);
+        // Cell 2 takes its rock from cell 0, cell 3 from cell 1; the cells they left are rifts
+        var sources = new[] { -1, -1, 0, 1 };
+        Assert.Equal(cc, sources.Length);
+        stack.RemapFromSources(sources, 100);
 
         // Cell 2 should now have the continental stratigraphy from cell 0
         var layers2 = stack.GetLayers(2);
-        Assert.NotEmpty(layers2);
+        Assert.Equal(RockType.MET_GNEISS, layers2[0].RockType);
 
         // Cell 3 should now have the oceanic stratigraphy from cell 1
         var layers3 = stack.GetLayers(3);
-        Assert.NotEmpty(layers3);
+        Assert.Equal(RockType.IGN_GABBRO, layers3[0].RockType);
     }
 
     [Fact]
-    public void RemapColumns_GapCellsGetFreshOceanicBasement()
+    public void Remap_GapCellsGetFreshOceanicBasement()
     {
         var stack = new StratigraphyStack();
-        var cc = 4;
 
         stack.InitializeBasement(0, false, 1000);
 
-        // Mapping: cell 0 → cell 1; cells 2, 3 are gaps
-        var mapping = new int[] { 1, 1, 2, 3 };
-        var hitCount = new int[] { 0, 2, 1, 1 };
-
-        stack.RemapColumns(mapping, cc, hitCount, 100);
+        // Cell 0's rock moved to cell 1, leaving cell 0 as a rift
+        stack.RemapFromSources([-1, 0, 2, 3], 100);
 
         // Cell 0 should have fresh oceanic basement (gap fill)
         var layers0 = stack.GetLayers(0);
@@ -349,12 +344,12 @@ public class PlateAdvectionTests
         engine.Tick(100, 0.5);
 
         var timings = engine.LastAdvectionPhaseTimings;
-        Assert.True(timings.TotalMs >= 0);
-        Assert.True(timings.Phase2ScatterCollisionMs >= 0);
-        Assert.True(timings.TotalMs >= timings.Phase2ScatterCollisionMs);
+        Assert.True(timings.TotalMs > 0);
+        Assert.True(timings.ResolveMs > 0);
+        Assert.True(timings.TotalMs >= timings.ResolveMs);
 
         var advectLog = log.GetAll().LastOrDefault(e => e.Type == "ADVECT_PHASE_STATS");
         Assert.NotNull(advectLog);
-        Assert.Contains("scatter=", advectLog!.Description);
+        Assert.Contains("resolve=", advectLog!.Description);
     }
 }

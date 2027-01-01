@@ -140,13 +140,14 @@ public static class FeatureNameGenerator
     private static (string[] onsets, string[] nuclei, string[] codas, string[] descriptors)
         GetBanks(FeatureType type) => type switch
         {
-            FeatureType.Ocean or FeatureType.Sea or FeatureType.InlandSea =>
+            FeatureType.Ocean or FeatureType.Sea or FeatureType.InlandSea or FeatureType.OceanCurrentSystem =>
                 (OceanicOnsets, OceanicNuclei, OceanicCodas, OceanDescriptors),
             FeatureType.Continent or FeatureType.Island or FeatureType.IslandChain
                 or FeatureType.TectonicPlate =>
                 (ContinentOnsets, ContinentNuclei, ContinentCodas, ContinentDescriptors),
             FeatureType.MountainRange or FeatureType.MountainPeak or FeatureType.Rift
-                or FeatureType.SubductionZone or FeatureType.ImpactBasin =>
+                or FeatureType.SubductionZone or FeatureType.Suture or FeatureType.ImpactBasin
+                or FeatureType.Craton or FeatureType.Orogen =>
                 (MountainOnsets, MountainNuclei, MountainCodas, MountainDescriptors),
             FeatureType.River or FeatureType.RiverDelta or FeatureType.Lake =>
                 (RiverOnsets, RiverNuclei, RiverCodas, RiverDescriptors),
@@ -171,10 +172,16 @@ public static class FeatureNameGenerator
         return sb.ToString();
     }
 
+    private static readonly string[] DirectionalPrefixes =
+        ["North ", "South ", "East ", "West ", "Greater ", "Lesser ", "New ", "Upper ", "Lower "];
+
+    /// <summary>True when the name already marks a part of another feature, such as "North Kar".</summary>
+    public static bool HasDirectionalPrefix(string name)
+        => DirectionalPrefixes.Any(p => name.StartsWith(p, StringComparison.Ordinal));
+
     private static string AddDirectionalPrefix(Xoshiro256ss rng, string name)
     {
-        string[] prefixes = ["North ", "South ", "East ", "West ", "Greater ", "Lesser ", "New ", "Upper ", "Lower "];
-        return prefixes[rng.NextInt(0, prefixes.Length - 1)] + name;
+        return DirectionalPrefixes[rng.NextInt(0, DirectionalPrefixes.Length - 1)] + name;
     }
 
     private static string BuildPortmanteau(Xoshiro256ss rng, string name)

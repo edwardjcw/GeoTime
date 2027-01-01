@@ -33,7 +33,15 @@ public sealed class HydroDetectorService
 
     private const float LakeMinKm2      =    1_000f;
     private const float InlandSeaMinKm2 =  100_000f;
-    private const double EarthRadiusKm  =    6_371.0;
+
+    /// <summary>Share of precipitation that runs off the land into rivers and lakes.</summary>
+    private const float RunoffFraction = 0.35f;
+
+    /// <summary>Highest latitude (absolute) of a monsoon climate; rain beyond it comes from storm tracks.</summary>
+    private const double MonsoonLatMax = 30;
+
+    /// <summary>Half-width (degrees) of the belt covered by a jet stream.</summary>
+    private const double JetHalfWidthDeg = 3;
 
     // ── Atmospheric-feature constants ─────────────────────────────────────────
 
@@ -84,17 +92,29 @@ public sealed class HydroDetectorService
         // Persist flow accumulation so ErosionEngine can boost channel erosion.
         Array.Copy(accumulation, state.RiverChannelMap, state.CellCount);
 
+        // Catchment area (km²) and the rain falling on it (km² · mm/yr) for every cell.
+        var cellArea = new float[state.CellCount];
+        var cellRain = new float[state.CellCount];
+        for (var i = 0; i < state.CellCount; i++)
+        {
+            cellArea[i] = (float)GridGeometry.CellAreaKm2(i, gs);
+            cellRain[i] = cellArea[i] * state.PrecipitationMap[i];
+        }
+        var catchmentKm2 = Accumulate(flowDir, cellArea);
+        var catchmentRain = Accumulate(flowDir, cellRain);
+
         // ── River features ───────────────────────────────────────────────────
-        DetectRivers(state, flowDir, accumulation, registry, currentTick);
+        DetectRivers(state, flowDir, accumulation, catchmentKm2, catchmentRain, registry, currentTick);
 
         // ── Lake / inland-sea features ───────────────────────────────────────
-        DetectLakes(state, flowDir, accumulation, registry, currentTick);
+        DetectLakes(state, flowDir, catchmentKm2, catchmentRain, registry, currentTick);
 
         // ── Atmospheric features ─────────────────────────────────────────────
         DetectItcz(state, registry, currentTick);
         DetectJetStreams(state, registry, currentTick);
         DetectMonsoonBelts(state, registry, currentTick);
         DetectHurricaneCorridors(state, registry, currentTick);
+        DetectOceanCurrents(state, registry, currentTick);
     }
 
     // ── D8 flow direction ─────────────────────────────────────────────────────
@@ -112,9 +132,10 @@ public sealed class HydroDetectorService
 
         for (var i = 0; i < cc; i++)
         {
+            double h   = heightMap[i];
+            if (h < 0) continue; // rivers end at the sea
             // Water flows from land into sea or to lower land cells.
             int row = i / gs, col = i % gs;
-            double h   = heightMap[i];
             var best   = -1;
             var bestDh = 0.0; // must be positive (flowing downhill)
 
@@ -127,6 +148,7 @@ public sealed class HydroDetectorService
                 int nc = (col + dc + gs) % gs;
                 int ni = nr * gs + nc;
                 var dh = h - heightMap[ni]; // positive = downhill
+                if (dr != 0 && dc != 0) dh /= Math.Sqrt(2); // diagonal neighbours are farther away
                 if (dh > bestDh) { bestDh = dh; best = ni; }
             }
             dir[i] = best;
@@ -140,9 +162,16 @@ public sealed class HydroDetectorService
     /// </summary>
     public static float[] ComputeFlowAccumulation(int[] flowDir, int gs)
     {
-        var cc    = gs * gs;
-        var accum = new float[cc];
-        Array.Fill(accum, 1f); // every cell contributes at least itself
+        var ones = new float[gs * gs];
+        Array.Fill(ones, 1f); // every cell contributes at least itself
+        return Accumulate(flowDir, ones);
+    }
+
+    /// <summary>Sums a per-cell amount over everything upstream of, and including, each cell.</summary>
+    private static float[] Accumulate(int[] flowDir, float[] amount)
+    {
+        var cc    = flowDir.Length;
+        var accum = (float[])amount.Clone();
 
         // Count in-degrees so we can do a proper topological sort.
         var inDeg = new int[cc];
@@ -171,6 +200,8 @@ public sealed class HydroDetectorService
         SimulationState state,
         int[] flowDir,
         float[] accumulation,
+        float[] catchmentKm2,
+        float[] catchmentRain,
         FeatureRegistry registry,
         long tick)
     {
@@ -204,24 +235,24 @@ public sealed class HydroDetectorService
             var stem = TraceStem(outlet, flowDir, accumulation, visited, gs);
             if (stem.Count < MinRiverStemCells) continue;
 
-            var (cLat, cLon) = ComputeCentroid(stem, gs);
+            var (cLat, cLon) = GridGeometry.Centroid(stem, gs);
             var lengthKm     = ComputePathLengthKm(stem, gs);
 
-            // Discharge proxy: mean accumulation × mean precipitation in catchment.
-            float meanAccum  = (float)stem.Average(i => accumulation[i]);
+            // Discharge at the mouth: runoff from the whole catchment. km²·mm/yr = 1000 m³/yr.
+            const float SecondsPerYear = 3.156e7f;
             float meanPrecip = (float)stem.Average(i => state.PrecipitationMap[i]);
-            float discharge  = meanAccum * meanPrecip * 1e-6f; // normalised proxy
+            float discharge  = catchmentRain[outlet] * 1000f * RunoffFraction / SecondsPerYear;
 
             // Delta classification at the outlet (first element of the stem list).
             int outletCell = stem[0];
-            float gradient = stem.Count > 1
-                ? MathF.Abs(state.HeightMap[stem[^1]] - state.HeightMap[outletCell]) / (float)stem.Count
+            float gradient = lengthKm > 0f // m per km
+                ? MathF.Abs(state.HeightMap[stem[^1]] - state.HeightMap[outletCell]) / lengthKm
                 : 0f;
             string deltaType = gradient > 5f ? "fan_delta"
                              : meanPrecip > 800f ? "birdfoot_delta"
                              : "estuarine";
 
-            var id   = MakeId(FeatureType.River, riverIdx);
+            var id   = FeatureDetectorService.MakeId(FeatureType.River, riverIdx);
             var name = FeatureNameGenerator.Generate(_planetSeed, FeatureType.River, riverIdx);
             var snap = new FeatureSnapshot(tick, long.MaxValue, name, cLat, cLon,
                 0f, FeatureStatus.Active, null, null, null);
@@ -234,6 +265,7 @@ public sealed class HydroDetectorService
             feature.History.Add(snap);
             feature.Metrics["river_length_km"] = lengthKm;
             feature.Metrics["discharge_m3s"]   = discharge;
+            feature.Metrics["catchment_km2"]   = catchmentKm2[outlet];
             feature.Metrics["gradient"]        = gradient;
             feature.Metrics[deltaType]         = 1f;
 
@@ -289,39 +321,35 @@ public sealed class HydroDetectorService
     private void DetectLakes(
         SimulationState state,
         int[] flowDir,
-        float[] accumulation,
+        float[] catchmentKm2,
+        float[] catchmentRain,
         FeatureRegistry registry,
         long tick)
     {
-        var gs       = state.GridSize;
-        var cc       = state.CellCount;
-        var visitedL = new bool[cc];
+        var gs      = state.GridSize;
+        var cc      = state.CellCount;
+        var flooded = new bool[cc];
 
-        // Endorheic basin sinks: land cells with no outflow (flowDir == -1) but
-        // surrounded by land cells (i.e., not coastal ocean pits).
+        // Endorheic basin sinks: land cells with no outflow (flowDir == -1).
         int lakeIdx = 0;
         for (var sink = 0; sink < cc; sink++)
         {
-            if (visitedL[sink]) continue;
+            if (flooded[sink]) continue;
             if (flowDir[sink] != -1) continue;
-            if (state.HeightMap[sink] < 0f) continue; // skip ocean pits
+            if (state.HeightMap[sink] < 0f) continue; // skip the sea
 
-            // BFS: expand to all land cells that drain into this sink.
-            var basin = FloodFillUpstream(sink, flowDir, state.HeightMap, visitedL, gs);
-            if (basin.Count == 0) continue;
+            var (cells, basinKm2, isFull) = FillDepression(sink, state, flowDir, catchmentKm2, catchmentRain, flooded);
+            if (cells.Count == 0) continue;
+            foreach (var ci in cells) flooded[ci] = true;
 
-            var areaKm2 = basin.Sum(i => CellAreaKm2(i, gs));
+            var areaKm2 = GridGeometry.AreaKm2(cells, gs);
             if (areaKm2 < LakeMinKm2) continue;
 
-            var (cLat, cLon) = ComputeCentroid(basin, gs);
-            float meanPrecip = (float)basin.Average(i => state.PrecipitationMap[i]);
-            float meanTemp   = (float)basin.Average(i => state.TemperatureMap[i]);
-            // Salinity proxy: hot/dry basins → saline
-            float evapProxy  = meanTemp > 15f ? (meanTemp - 15f) * 50f : 0f;
-            bool isSaline    = evapProxy > meanPrecip;
+            var (cLat, cLon) = GridGeometry.Centroid(cells, gs);
+            float meanPrecip = (float)cells.Average(i => state.PrecipitationMap[i]);
 
             var type = areaKm2 >= InlandSeaMinKm2 ? FeatureType.InlandSea : FeatureType.Lake;
-            var id   = MakeId(type, lakeIdx);
+            var id   = FeatureDetectorService.MakeId(type, lakeIdx);
             var name = FeatureNameGenerator.Generate(_planetSeed, type, lakeIdx);
             var snap = new FeatureSnapshot(tick, long.MaxValue, name, cLat, cLon,
                 areaKm2, FeatureStatus.Active, null, null, null);
@@ -329,11 +357,13 @@ public sealed class HydroDetectorService
             {
                 Id          = id,
                 Type        = type,
-                CellIndices = [.. basin],
+                CellIndices = cells,
             };
             feature.History.Add(snap);
-            feature.Metrics["area_km2"]     = areaKm2;
-            feature.Metrics["is_saline"]    = isSaline ? 1f : 0f;
+            feature.Metrics["area_km2"]      = areaKm2;
+            feature.Metrics["catchment_km2"] = basinKm2;
+            // A lake that never overflows keeps every salt its rivers bring in.
+            feature.Metrics["is_saline"]     = isFull ? 0f : 1f;
             feature.Metrics["mean_precip_mm"] = meanPrecip;
 
             registry.Features[id] = feature;
@@ -342,44 +372,74 @@ public sealed class HydroDetectorService
     }
 
     /// <summary>
-    /// BFS from <paramref name="sink"/> collecting all land cells whose flow
-    /// paths ultimately lead to this sink (i.e., the drainage basin).
+    /// Floods the depression around <paramref name="sink"/>, lowest ground first, until the water
+    /// reaches a pass and spills out, or until evaporation from the surface balances the inflow.
+    /// Returns the lake's own cells, its catchment, and whether it is full to the pass.
     /// </summary>
-    private static List<int> FloodFillUpstream(
-        int sink, int[] flowDir, float[] heightMap, bool[] visited, int gs)
+    private static (List<int> cells, float basinKm2, bool isFull) FillDepression(
+        int sink, SimulationState state, int[] flowDir,
+        float[] catchmentKm2, float[] catchmentRain, bool[] flooded)
     {
-        var result = new List<int>();
-        var queue  = new Queue<int>();
+        var gs = state.GridSize;
+        var hm = state.HeightMap;
+        var cells = new List<int>();
+        var seen = new HashSet<int> { sink };
+        var frontier = new PriorityQueue<int, float>();
+        frontier.Enqueue(sink, hm[sink]);
 
-        if (!visited[sink] && heightMap[sink] >= 0f)
+        float level = hm[sink], areaKm2 = 0f, basinKm2 = 0f, inflow = 0f;
+        // Open-water evaporation (mm/yr), rising with temperature; some always occurs.
+        var evaporation = Math.Max(100f, 500f + 40f * state.TemperatureMap[sink]);
+        Span<int> neighbors = stackalloc int[8];
+
+        while (frontier.TryDequeue(out var ci, out var h))
         {
-            visited[sink] = true;
-            queue.Enqueue(sink);
-        }
-
-        var cc = gs * gs;
-        while (queue.Count > 0)
-        {
-            var ci  = queue.Dequeue();
-            result.Add(ci);
-            int row = ci / gs, col = ci % gs;
-
-            for (int dr = -1; dr <= 1; dr++)
-            for (int dc = -1; dc <= 1; dc++)
+            if (h < level || flooded[ci])
             {
-                if (dr == 0 && dc == 0) continue;
-                int nr = row + dr;
-                if (nr < 0 || nr >= gs) continue;
-                int nc = (col + dc + gs) % gs;
-                int ni = nr * gs + nc;
-                if (visited[ni]) continue;
-                if (heightMap[ni] < 0f) continue;
-                if (flowDir[ni] != ci) continue; // only cells that drain INTO ci
-                visited[ni] = true;
-                queue.Enqueue(ni);
+                // Found lower ground, or another lake, beyond the pass: the water spills there.
+                cells.RemoveAll(i => hm[i] >= level && i != sink);
+                return (cells, basinKm2, true);
             }
+            level = h;
+            if (flowDir[ci] < 0) // flat floors have several sinks that share one lake
+            {
+                basinKm2 += catchmentKm2[ci];
+                inflow += catchmentRain[ci] * RunoffFraction;
+            }
+
+            var cellKm2 = (float)GridGeometry.CellAreaKm2(ci, gs);
+            if (cells.Count > 0 && (areaKm2 + cellKm2) * evaporation > inflow) return (cells, basinKm2, false);
+            cells.Add(ci);
+            areaKm2 += cellKm2;
+
+            foreach (var ni in neighbors[..GridGeometry.Neighbors8(ci, gs, neighbors)])
+                if (seen.Add(ni)) frontier.Enqueue(ni, hm[ni]);
         }
-        return result;
+        return (cells, basinKm2, false);
+    }
+
+    /// <summary>
+    /// The cells water passes through from <paramref name="cell"/> downhill, continuing over the
+    /// sea floor to the first cell with no lower neighbour.
+    /// </summary>
+    public static List<int> TraceDownhill(float[] heightMap, int gs, int cell)
+    {
+        var path = new List<int> { cell };
+        Span<int> neighbors = stackalloc int[8];
+        while (true)
+        {
+            var next = -1;
+            var steepest = 0.0;
+            foreach (var ni in neighbors[..GridGeometry.Neighbors8(cell, gs, neighbors)])
+            {
+                double drop = heightMap[cell] - heightMap[ni];
+                if (ni / gs != cell / gs && ni % gs != cell % gs) drop /= Math.Sqrt(2); // as in the flow directions
+                if (drop > steepest) { steepest = drop; next = ni; }
+            }
+            if (next < 0) return path;
+            path.Add(next);
+            cell = next;
+        }
     }
 
     // ── Atmospheric features ──────────────────────────────────────────────────
@@ -422,9 +482,9 @@ public sealed class HydroDetectorService
             }
         }
 
-        float itczLat = 90f - bestRow * (180f / gs);
+        float itczLat = (float)GridGeometry.RowLatDeg(bestRow, gs);
 
-        var id   = MakeId(FeatureType.ITCZ, 0);
+        var id   = FeatureDetectorService.MakeId(FeatureType.ITCZ, 0);
         var name = FeatureNameGenerator.Generate(_planetSeed, FeatureType.ITCZ, 0);
         var snap = new FeatureSnapshot(tick, long.MaxValue, name, itczLat, 0f,
             0f, FeatureStatus.Active, null, null, null);
@@ -471,12 +531,17 @@ public sealed class HydroDetectorService
                 if (windRow > bestWind) { bestWind = windRow; bestRow = row; }
             }
 
-            float jetLat = 90f - bestRow * (180f / gs);
-            var id   = MakeId(FeatureType.JetStream, jetIdx);
+            float jetLat = (float)GridGeometry.RowLatDeg(bestRow, gs);
+            var id   = FeatureDetectorService.MakeId(FeatureType.JetStream, jetIdx);
             var name = FeatureNameGenerator.Generate(_planetSeed, FeatureType.JetStream, jetIdx);
             var snap = new FeatureSnapshot(tick, long.MaxValue, name, jetLat, 0f,
                 0f, FeatureStatus.Active, null, null, null);
             var feature = new DetectedFeature { Id = id, Type = FeatureType.JetStream };
+            for (int row = 0; row < gs; row++)
+            {
+                if (Math.Abs(GridGeometry.RowLatDeg(row, gs) - jetLat) > JetHalfWidthDeg && row != bestRow) continue;
+                for (int col = 0; col < gs; col++) feature.CellIndices.Add(row * gs + col);
+            }
             feature.History.Add(snap);
             feature.Metrics["latitude"]       = jetLat;
             feature.Metrics["mean_wind_ms"]   = bestWind;
@@ -500,20 +565,21 @@ public sealed class HydroDetectorService
         for (var i = 0; i < cc; i++)
         {
             if (state.HeightMap[i] < 0f) continue;
+            if (Math.Abs(GridGeometry.RowLatDeg(i / gs, gs)) > MonsoonLatMax) continue;
             if (state.PrecipitationMap[i] >= MonsoonPrecipThreshold)
                 monsoonCells.Add(i);
         }
 
         if (monsoonCells.Count == 0) return;
 
-        var (cLat, cLon) = ComputeCentroid(monsoonCells, gs);
+        var (cLat, cLon) = GridGeometry.Centroid(monsoonCells, gs);
         float meanPrecip = (float)monsoonCells.Average(i => state.PrecipitationMap[i]);
 
-        var id   = MakeId(FeatureType.MonsoonBelt, 0);
+        var id   = FeatureDetectorService.MakeId(FeatureType.MonsoonBelt, 0);
         var name = FeatureNameGenerator.Generate(_planetSeed, FeatureType.MonsoonBelt, 0);
         var snap = new FeatureSnapshot(tick, long.MaxValue, name, cLat, cLon,
             0f, FeatureStatus.Active, null, null, null);
-        var feature = new DetectedFeature { Id = id, Type = FeatureType.MonsoonBelt };
+        var feature = new DetectedFeature { Id = id, Type = FeatureType.MonsoonBelt, CellIndices = monsoonCells };
         feature.History.Add(snap);
         feature.Metrics["cell_count"]      = monsoonCells.Count;
         feature.Metrics["mean_precip_mm"]  = meanPrecip;
@@ -538,7 +604,7 @@ public sealed class HydroDetectorService
             for (var i = 0; i < cc; i++)
             {
                 if (state.HeightMap[i] >= 0f) continue; // ocean only
-                float lat = 90f - (i / gs) * (180f / gs);
+                float lat = (float)GridGeometry.RowLatDeg(i / gs, gs);
                 float absLat = MathF.Abs(lat);
                 if (absLat < HurricaneLatMin || absLat > HurricaneLatMax) continue;
                 if (hemisphere > 0 && lat < 0) continue;
@@ -549,14 +615,14 @@ public sealed class HydroDetectorService
 
             if (corridorCells.Count == 0) continue;
 
-            var (cLat, cLon) = ComputeCentroid(corridorCells, gs);
+            var (cLat, cLon) = GridGeometry.Centroid(corridorCells, gs);
             float meanSst    = (float)corridorCells.Average(i => state.TemperatureMap[i]);
 
-            var id   = MakeId(FeatureType.HurricaneCorridor, corrIdx);
+            var id   = FeatureDetectorService.MakeId(FeatureType.HurricaneCorridor, corrIdx);
             var name = FeatureNameGenerator.Generate(_planetSeed, FeatureType.HurricaneCorridor, corrIdx);
             var snap = new FeatureSnapshot(tick, long.MaxValue, name, cLat, cLon,
                 0f, FeatureStatus.Active, null, null, null);
-            var feature = new DetectedFeature { Id = id, Type = FeatureType.HurricaneCorridor };
+            var feature = new DetectedFeature { Id = id, Type = FeatureType.HurricaneCorridor, CellIndices = corridorCells };
             feature.History.Add(snap);
             feature.Metrics["cell_count"]  = corridorCells.Count;
             feature.Metrics["mean_sst_c"]  = meanSst;
@@ -566,34 +632,28 @@ public sealed class HydroDetectorService
         }
     }
 
-    // ── Geometry helpers ──────────────────────────────────────────────────────
-
-    private static (float lat, float lon) CellToLatLon(int ci, int gs)
+    /// <summary>Registers the warm boundary currents that this planet's coastlines produce.</summary>
+    private void DetectOceanCurrents(SimulationState state, FeatureRegistry registry, long tick)
     {
-        int row = ci / gs, col = ci % gs;
-        return (90f - row * (180f / gs), -180f + col * (360f / gs));
-    }
-
-    private static float CellAreaKm2(int ci, int gs)
-    {
-        var (lat, _) = CellToLatLon(ci, gs);
-        double latRad  = lat * Math.PI / 180.0;
-        double dLatRad = Math.PI / gs;
-        double dLonRad = 2 * Math.PI / gs;
-        return (float)(EarthRadiusKm * EarthRadiusKm * dLatRad * dLonRad * Math.Abs(Math.Cos(latRad)));
-    }
-
-    private static (float lat, float lon) ComputeCentroid(List<int> cells, int gs)
-    {
-        if (cells.Count == 0) return (0f, 0f);
-        double sumLat = 0, sumLon = 0;
-        foreach (var ci in cells)
+        var index = 0;
+        foreach (var current in OceanCurrents.FindBoundaryCurrents(state.HeightMap, state.GridSize))
         {
-            var (lat, lon) = CellToLatLon(ci, gs);
-            sumLat += lat; sumLon += lon;
+            var id   = FeatureDetectorService.MakeId(FeatureType.OceanCurrentSystem, index);
+            var name = FeatureNameGenerator.Generate(_planetSeed, FeatureType.OceanCurrentSystem, index);
+            var feature = new DetectedFeature
+            {
+                Id = id, Type = FeatureType.OceanCurrentSystem, CellIndices = current.CellIndices,
+            };
+            feature.History.Add(new FeatureSnapshot(tick, long.MaxValue, name,
+                (float)current.CenterLat, (float)current.CenterLon, 0f, FeatureStatus.Active, null, null, null));
+            feature.Metrics["cell_count"] = current.CellIndices.Count;
+            feature.Metrics["mean_sst_c"] = (float)current.CellIndices.Average(i => state.TemperatureMap[i]);
+            registry.Features[id] = feature;
+            index++;
         }
-        return ((float)(sumLat / cells.Count), (float)(sumLon / cells.Count));
     }
+
+    // ── Geometry helpers ──────────────────────────────────────────────────────
 
     /// <summary>Approximate path length in km along a list of grid-cell indices.</summary>
     private static float ComputePathLengthKm(List<int> stem, int gs)
@@ -602,24 +662,10 @@ public sealed class HydroDetectorService
         double totalKm = 0;
         for (int k = 1; k < stem.Count; k++)
         {
-            var (lat1, lon1) = CellToLatLon(stem[k - 1], gs);
-            var (lat2, lon2) = CellToLatLon(stem[k],     gs);
-            totalKm += GreatCircleKm(lat1, lon1, lat2, lon2);
+            var (lat1, lon1) = GridGeometry.CellToLatLon(stem[k - 1], gs);
+            var (lat2, lon2) = GridGeometry.CellToLatLon(stem[k],     gs);
+            totalKm += CrossSectionEngine.CentralAngle(lat1, lon1, lat2, lon2) * GridGeometry.EarthRadiusKm;
         }
         return (float)totalKm;
     }
-
-    private static double GreatCircleKm(double lat1, double lon1, double lat2, double lon2)
-    {
-        const double Deg2Rad = Math.PI / 180.0;
-        double dLat = (lat2 - lat1) * Deg2Rad;
-        double dLon = (lon2 - lon1) * Deg2Rad;
-        double a = Math.Sin(dLat / 2) * Math.Sin(dLat / 2)
-                 + Math.Cos(lat1 * Deg2Rad) * Math.Cos(lat2 * Deg2Rad)
-                   * Math.Sin(dLon / 2) * Math.Sin(dLon / 2);
-        return 2 * EarthRadiusKm * Math.Atan2(Math.Sqrt(a), Math.Sqrt(1 - a));
-    }
-
-    private static string MakeId(FeatureType type, int index)
-        => $"{type.ToString().ToLowerInvariant()}_{index:D4}";
 }

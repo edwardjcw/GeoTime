@@ -46,6 +46,15 @@ void AGeoTimeTerrainActor::LoadHeightmap()
 
 void AGeoTimeTerrainActor::OnHeightmapReceived(const TArray<float>& Heights)
 {
+    const int32 GridSize = TerrainMeta.GridSize;
+    if (Heights.Num() != GridSize * GridSize)
+    {
+        UE_LOG(LogTemp, Error,
+            TEXT("GeoTimeTerrainActor: expected %d heights, received %d"),
+            GridSize * GridSize, Heights.Num());
+        return;
+    }
+
     HeightmapData   = Heights;
     bHeightmapLoaded = true;
     BuildMesh();
@@ -68,24 +77,58 @@ void AGeoTimeTerrainActor::LoadTile(int32 TileX, int32 TileY, int32 Lod)
 }
 
 void AGeoTimeTerrainActor::OnTerrainTileReceived(
-    const TArray<float>& /*TileHeights*/)
+    int32 TileX, int32 TileY, int32 Lod, const TArray<float>& TileHeights)
 {
-    // In a streaming implementation the caller would supply TileX/TileY
-    // through a closure or a pending-request queue.  For simplicity the
-    // full-heightmap path is the primary route; tile streaming is a
-    // future optimization.
-    UE_LOG(LogTemp, Log,
-        TEXT("GeoTimeTerrainActor: terrain tile received (%d floats)"),
-        0 /* TileHeights.Num() – unavailable without capture */);
+    const int32 GridSize = TerrainMeta.GridSize;
+    const int32 OriginX  = TileX * TileSize;
+    const int32 OriginY  = TileY * TileSize;
+    if (OriginX < 0 || OriginX >= GridSize || OriginY < 0 || OriginY >= GridSize)
+        return;
+
+    // Same sampling as the backend's terrain-tile endpoint.
+    const int32 Step   = 1 << FMath::Clamp(Lod, 0, 4);
+    const int32 Width  = FMath::Min(TileSize, GridSize - OriginX);
+    const int32 Height = FMath::Min(TileSize, GridSize - OriginY);
+    const int32 Cols   = FMath::DivideAndRoundUp(Width, Step);
+    const int32 Rows   = FMath::DivideAndRoundUp(Height, Step);
+    if (TileHeights.Num() != Cols * Rows)
+    {
+        UE_LOG(LogTemp, Error,
+            TEXT("GeoTimeTerrainActor: tile (%d, %d) LOD %d: expected %d heights, received %d"),
+            TileX, TileY, Lod, Cols * Rows, TileHeights.Num());
+        return;
+    }
+
+    if (HeightmapData.Num() != GridSize * GridSize)
+        HeightmapData.Init(0.f, GridSize * GridSize);
+
+    for (int32 Row = 0; Row < Height; ++Row)
+    {
+        for (int32 Col = 0; Col < Width; ++Col)
+        {
+            // Without a full heightmap, each sample also fills the cells it stands for.
+            // With one, only the sampled cells change so that finer data is kept.
+            const bool bSampled = Row % Step == 0 && Col % Step == 0;
+            if (bSampled || !bHeightmapLoaded)
+            {
+                HeightmapData[(OriginY + Row) * GridSize + OriginX + Col] =
+                    TileHeights[(Row / Step) * Cols + Col / Step];
+            }
+        }
+    }
+
+    const int32 NumTilesX = FMath::DivideAndRoundUp(GridSize, TileSize);
+    BuildMeshSection(TileY * NumTilesX + TileX,
+                     OriginX, OriginY, Width, Height, Step);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 
 float AGeoTimeTerrainActor::SampleHeightAtLatLon(double Lat, double Lon) const
 {
-    if (!bHeightmapLoaded) return 0.f;
-
+    // Also valid after LoadTile() alone; cells that have not arrived read as sea level.
     const int32 GridSize = TerrainMeta.GridSize;
+    if (GridSize <= 0 || HeightmapData.Num() != GridSize * GridSize) return 0.f;
 
     // Map lat/lon to grid col/row (equirectangular projection)
     const double NormLon = (Lon + 180.0) / 360.0;  // [0,1]
@@ -96,8 +139,7 @@ float AGeoTimeTerrainActor::SampleHeightAtLatLon(double Lat, double Lon) const
     const int32 Row = FMath::Clamp(
         (int32)(NormLat * GridSize), 0, GridSize - 1);
 
-    const float NormHeight = HeightmapData[Row * GridSize + Col];
-    return HeightToWorldCm(NormHeight);
+    return HeightToWorldCm(HeightmapData[Row * GridSize + Col]);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -157,9 +199,14 @@ void AGeoTimeTerrainActor::BuildMeshSection(int32 SectionIndex,
             const int32 GridCol = FMath::Min(OriginX + Col * Step, GridSize - 1);
             const int32 GridRow = FMath::Min(OriginY + Row * Step, GridSize - 1);
 
-            const float NormHeight =
-                HeightmapData[GridRow * GridSize + GridCol];
-            const float WorldZ = HeightToWorldCm(NormHeight);
+            // The last row and column belong to the neighbouring tile, whose heights are
+            // unknown when tiles are loaded alone: repeat this tile's edge instead.
+            const int32 SampleCol = bHeightmapLoaded
+                ? GridCol : FMath::Min(GridCol, OriginX + Width - 1);
+            const int32 SampleRow = bHeightmapLoaded
+                ? GridRow : FMath::Min(GridRow, OriginY + Height - 1);
+            const float WorldZ = HeightToWorldCm(
+                HeightmapData[SampleRow * GridSize + SampleCol]);
             const FVector2D WorldXY = GridToWorldXY(GridCol, GridRow);
 
             Vertices.Add(FVector(WorldXY.X, WorldXY.Y, WorldZ));
@@ -198,13 +245,11 @@ void AGeoTimeTerrainActor::BuildMeshSection(int32 SectionIndex,
 
 // ─────────────────────────────────────────────────────────────────────────────
 
-float AGeoTimeTerrainActor::HeightToWorldCm(float NormalizedHeight) const
+float AGeoTimeTerrainActor::HeightToWorldCm(float HeightMetres) const
 {
-    // HeightMap values in the backend range approximately [-1, 1].
-    // Map them to [MinHeightCm, MaxHeightCm].
-    const float Range  = TerrainMeta.MaxHeightCm - TerrainMeta.MinHeightCm;
-    const float Offset = TerrainMeta.MinHeightCm;
-    return Offset + (NormalizedHeight * 0.5f + 0.5f) * Range;
+    // Sea level (0 m) is at world Z = 0.
+    return FMath::Clamp(HeightMetres * CmPerMetre,
+        TerrainMeta.MinHeightCm, TerrainMeta.MaxHeightCm);
 }
 
 FVector2D AGeoTimeTerrainActor::GridToWorldXY(int32 Col, int32 Row) const

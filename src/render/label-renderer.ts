@@ -4,7 +4,7 @@
 // class only handles DOM positioning and culling.
 //
 // Culling rules (per frame, per label):
-//   1. Back-hemisphere: projected.z > 1  → hidden (label is behind the globe)
+//   1. Horizon: hidden when the globe itself blocks the line of sight
 //   2. Zoom: cameraDistance > label.zoomLevel → hidden (too far away to matter)
 
 import * as THREE from 'three';
@@ -81,9 +81,9 @@ export class LabelRenderer {
         cosLat * Math.sin(lonRad),
       );
 
-      // Back-hemisphere culling: dot product of point (= outward normal on unit sphere)
-      // with camera position. When dot < small threshold, the point faces away from camera.
-      if (this._pos.dot(camera.position) < 0.05) {
+      // Horizon culling: a point p on the unit sphere is in view only when
+      // p·camera > 1. The small margin keeps mountains just past it labelled.
+      if (this._pos.dot(camera.position) < 0.95) {
         div.style.display = 'none';
         continue;
       }

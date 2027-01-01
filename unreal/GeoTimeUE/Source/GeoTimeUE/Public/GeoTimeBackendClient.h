@@ -79,7 +79,8 @@ struct FCameraState
 
 DECLARE_DELEGATE_OneParam(FOnTerrainMetaReceived,  const FTerrainMeta&);
 DECLARE_DELEGATE_OneParam(FOnHeightmapReceived,    const TArray<float>&);
-DECLARE_DELEGATE_OneParam(FOnTerrainTileReceived,  const TArray<float>&);
+/** Tile X, tile Y, LOD, then the tile's heights in metres. */
+DECLARE_DELEGATE_FourParams(FOnTerrainTileReceived, int32, int32, int32, const TArray<float>&);
 DECLARE_DELEGATE_OneParam(FOnCameraStateReceived,  const FCameraState&);
 DECLARE_DELEGATE_OneParam(FOnRequestError,         const FString&);
 
@@ -118,12 +119,13 @@ public:
     UFUNCTION(BlueprintCallable, Category = "GeoTime|Terrain")
     void FetchTerrainMeta();
 
-    /** Asynchronously fetch the full float32 heightmap. Fires OnHeightmapReceived. */
+    /** Asynchronously fetch the full float32 heightmap (metres). Fires OnHeightmapReceived. */
     UFUNCTION(BlueprintCallable, Category = "GeoTime|Terrain")
     void FetchHeightmapRaw();
 
     /**
-     * Asynchronously fetch a terrain tile at the given LOD.
+     * Asynchronously fetch a terrain tile (heights in metres) at the given LOD.
+     * Fires OnTerrainTileReceived with the same tile indices and LOD.
      * @param TileX  Tile column index.
      * @param TileY  Tile row index.
      * @param Lod    Level-of-detail: 0 = full resolution, 1 = half, 2 = quarter.
@@ -154,7 +156,8 @@ private:
     void OnHeightmapRawResponse(FHttpRequestPtr Req,
         FHttpResponsePtr Res, bool bSuccess);
     void OnTerrainTileResponse(FHttpRequestPtr Req,
-        FHttpResponsePtr Res, bool bSuccess);
+        FHttpResponsePtr Res, bool bSuccess,
+        int32 TileX, int32 TileY, int32 Lod);
     void OnCameraStateResponse(FHttpRequestPtr Req,
         FHttpResponsePtr Res, bool bSuccess);
 

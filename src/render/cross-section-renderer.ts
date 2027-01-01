@@ -77,6 +77,7 @@ const ROCK_COLORS: Record<number, string> = {
   [RockType.SED_LATERITE]:     '#c04020',
   [RockType.SED_CALICHE]:      '#f0e8d0',
   [RockType.SED_REGOLITH]:     '#b8a888',
+  [RockType.SED_OIL_SHALE]:    '#3f352a',
 
   // Metamorphic
   [RockType.MET_SLATE]:        '#4a4a5a',
@@ -149,6 +150,7 @@ const ROCK_NAMES: Record<number, string> = {
   [RockType.SED_LATERITE]:     'Laterite',
   [RockType.SED_CALICHE]:      'Caliche',
   [RockType.SED_REGOLITH]:     'Regolith',
+  [RockType.SED_OIL_SHALE]:    'Oil Shale',
   [RockType.MET_SLATE]:        'Slate',
   [RockType.MET_PHYLLITE]:     'Phyllite',
   [RockType.MET_SCHIST]:       'Schist',

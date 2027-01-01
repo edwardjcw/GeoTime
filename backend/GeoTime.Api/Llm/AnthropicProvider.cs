@@ -46,7 +46,7 @@ public sealed class AnthropicProvider : ILlmProvider
         {
             var body = new
             {
-                model      = cfg.Model ?? DefaultModel,
+                model      = cfg.Model.OrDefault(DefaultModel),
                 max_tokens = 1,
                 messages   = new[] { new { role = "user", content = "ping" } },
             };
@@ -66,7 +66,7 @@ public sealed class AnthropicProvider : ILlmProvider
         var cfg = GetConfig();
         var body = new
         {
-            model      = cfg.Model ?? DefaultModel,
+            model      = cfg.Model.OrDefault(DefaultModel),
             max_tokens = 4096,
             system     = systemPrompt,
             messages   = new[] { new { role = "user", content = userPrompt } },
@@ -88,7 +88,7 @@ public sealed class AnthropicProvider : ILlmProvider
         var cfg = GetConfig();
         var body = new
         {
-            model      = cfg.Model ?? DefaultModel,
+            model      = cfg.Model.OrDefault(DefaultModel),
             max_tokens = 4096,
             stream     = true,
             system     = systemPrompt,

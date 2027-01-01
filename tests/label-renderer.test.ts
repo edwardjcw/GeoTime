@@ -201,3 +201,33 @@ describe('LabelRenderer', () => {
     expect(div.title).toBe('');
   });
 });
+
+describe('LabelRenderer — horizon and antimeridian', () => {
+  function shown(lat: number, lon: number, azimuthDeg: number): { visible: boolean; left: number } {
+    const container = document.createElement('div');
+    const renderer = new LabelRenderer(container);
+    renderer.setLabels([makeLabel({ centerLat: lat, centerLon: lon })]);
+    renderer.setVisible(true);
+    const camera = new THREE.PerspectiveCamera(50, 1, 0.01, 100);
+    const a = (azimuthDeg * Math.PI) / 180;
+    camera.position.set(3 * Math.cos(a), 0, 3 * Math.sin(a));
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    renderer.update(camera, 800, 800, 3);
+    const div = container.querySelector('div')!;
+    return { visible: div.style.display === 'block', left: parseFloat(div.style.left) };
+  }
+
+  it('hides labels that the globe itself blocks, not only those on the far half', () => {
+    // From distance 3 the horizon is acos(1/3) = 70.5° away.
+    expect(shown(0, 65, 0).visible).toBe(true);
+    expect(shown(0, 80, 0).visible).toBe(false);
+  });
+
+  it('places labels continuously across the antimeridian', () => {
+    const west = shown(0, 179.9, 180);
+    const east = shown(0, -179.9, 180);
+    expect(west.visible && east.visible).toBe(true);
+    expect(Math.abs(west.left - east.left)).toBeLessThan(5);
+  });
+});
