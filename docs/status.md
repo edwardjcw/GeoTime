@@ -1,5 +1,43 @@
 # GeoTime — docs/status.md
 
+## Visual Realism R0-R2 (2027-01-01)
+
+Phases R0 to R2 of [`plan-visual-realism.md`](plan-visual-realism.md) are implemented. Before and after: [`images/visual-realism-r0-r2.png`](images/visual-realism-r0-r2.png).
+
+### Changed behaviour
+
+- **Measuring (R0)**: `TerrainMetrics` and `GET /api/diagnostics/terrain` report land, lowland, shelf and coast figures. `npm run realism -- --out <folder>` runs fixed seeds and photographs them; see the top of `tools/realism.mjs` for options. The web app accepts `#view=lat,lon,distance`.
+- **Renderer (R1)**: height and normals are computed per pixel, so coasts follow the data. The sun is fixed in space (it used to follow the camera), the night side is dark, and output is tone mapped. Height exaggeration is about 6x (was about 32x).
+- **Continents (R2)**: `ContinentShaper` grows continents with noise and gives them a shelf and coastal plain. Plate borders and rifts are wavy. Torn continents stretch to a shelf (`SpreadThickCrust`).
+- **Crust budget**: only ocean crust sinks. Thicker crust is scraped onto the overriding plate; otherwise continents lost over a quarter of their crust in 2 Ga.
+- The same seed now gives a different planet than before.
+
+### Result (512 grid, seeds 42 / 7 / 1234)
+
+| | Target | New planet | 500 Ma after plates start | 2 Ga ago | Today |
+|---|---|---|---|---|---|
+| Land | - | 28 / 28 / 27% | 36 / 24 / 36% | 21 / 15 / 23% | 14 / 10 / 14% |
+| Surface at 0-1 km | 12% or more | 27 / 26 / 25% | 33 / 22 / 32% | 10 / 8 / 10% | 6 / 5 / 6% |
+| Shelf | 3-8% | 8.7 / 8.3 / 9.1% | 6.6 / 5.0 / 5.9% | 5.2 / 3.8 / 5.2% | 3.7 / 3.3 / 3.7% |
+| Median coastal land | below 300 m | 40 / 44 / 39 m | 97 / 76 / 102 m | 225 / 227 / 207 m | 283 / 261 / 270 m |
+
+Before: 0.3-3% at 0-1 km, 0-0.4% shelf, coasts at 1,300 m or more.
+
+### Proof
+
+Backend 585/585 (CPU), Vitest 504/504, Playwright 116/116, typecheck pass. 1 Ma tick at 512: 92-94 ms, against 94-97 ms for the previous commit measured the same way; generation takes about 0.1 s longer.
+
+### Risks and open points
+
+- Old planets lose too much land: 10-14% today, against 18-19% before this change (seeds 7 and 42) and 29% on Earth. Crust ends up in drowned margins and scattered islands. R3 should address this.
+- Shelves of a new planet are slightly above the target.
+- High mountains look blocky close up, and climate colours still have hard edges (R3 and R4).
+- Not checked: frame rate on a real graphics card (82k triangles, 16 height samples per pixel), the look of first-person mode, and the backend tests in GPU mode.
+
+### Unreal impact
+
+No API or format change. Unreal receives the new terrain automatically; its materials and height exaggeration are unchanged, so it will not match the web view.
+
 ## App Review Fixes (2026-12-31)
 
 All findings in [`app-review-2026-12-30.md`](app-review-2026-12-30.md) are addressed on `feature/plate-landmass-realism`, except the items under "Not verified" and "Left as is". This section is the current baseline; where it disagrees with an older section below, this one is right.

@@ -18,30 +18,15 @@ public sealed class PlanetGenerator(uint seed)
         var planetConfig = config ?? new SimulationPlanetConfig();
         var rng = new Xoshiro256ss(seed);
         var noise = new SimplexNoise(rng);
-        var gs = state.GridSize;
 
         var numPlates = rng.NextInt(10, 16);
-        var plates = GeneratePlates(rng, numPlates, state);
-        bool[]? continentalMask = null;
-        if (planetConfig.IsPlateTectonicsActive(SimClock.INITIAL_TIME))
-        {
-            continentalMask = BuildContinentalMask(rng, plates, state, out _);
-            GeneratePlateCoupledHeightMap(noise, continentalMask, state);
-        }
-        else
-        {
-            GenerateHeightMap(noise, state);
-        }
-
-        var seaLevel = FindSeaLevel(state.HeightMap, 0.70);
-        NormaliseHeightMap(state.HeightMap, seaLevel);
-        if (continentalMask != null)
-        {
-            var boundaryMask = ComputePlateBoundaryMask(state.PlateMap, state.GridSize);
-            EnforcePlateCoupledHeights(state, continentalMask, boundaryMask);
-        }
-
-        ClassifyPlatesAndCrust(plates, state);
+        var plates = GeneratePlates(rng, noise, numPlates, state);
+        var continental = planetConfig.IsPlateTectonicsActive(SimClock.INITIAL_TIME)
+            ? BuildContinentalMask(rng, noise, plates, state)
+            : BuildNoiseMask(noise, state);
+        ContinentShaper.Apply(state, continental, noise);
+        // Rock ages are deposition times in Ma; everything starts with the planet.
+        Array.Fill(state.RockAgeMap, (float)SimClock.INITIAL_TIME);
         ConsolidateLandPlateCoherence(state);
         // Soften col-0 / col-(gs-1) cliffs so the periodic lon wrap matches UV seam.
         GridSeamSync.SyncAntimeridian(state);
@@ -71,8 +56,12 @@ public sealed class PlanetGenerator(uint seed)
         return (cosLat * Math.Cos(lon), cosLat * Math.Sin(lon), Math.Sin(lat));
     }
 
-    /// <summary>Give each cell to the plate whose centre is nearest on the sphere.</summary>
-    private static void AssignNearestPlate(double[] centersLat, double[] centersLon, SimulationState state)
+    /// <summary>
+    /// Give each cell to the plate whose centre is nearest on the sphere. Noise, when given, bends
+    /// the otherwise straight borders.
+    /// </summary>
+    private static void AssignNearestPlate(
+        double[] centersLat, double[] centersLon, SimulationState state, SimplexNoise? borderNoise = null)
     {
         var gs = state.GridSize;
         var centers = centersLat.Zip(centersLon, LatLonToXYZ).ToArray();
@@ -82,6 +71,7 @@ public sealed class PlanetGenerator(uint seed)
             for (var col = 0; col < gs; col++)
             {
                 var (x, y, z) = LatLonToXYZ(lat, ColToLon(col, gs));
+                if (borderNoise != null) (x, y, z) = ContinentShaper.Warp(borderNoise, x, y, z);
                 var best = 0;
                 var bestDot = double.NegativeInfinity;
                 for (var p = 0; p < centers.Length; p++)
@@ -103,7 +93,7 @@ public sealed class PlanetGenerator(uint seed)
         return 2 * Math.Asin(Math.Min(1, Math.Sqrt(a)));
     }
 
-    private static List<PlateInfo> GeneratePlates(Xoshiro256ss rng, int numPlates, SimulationState state)
+    private static List<PlateInfo> GeneratePlates(Xoshiro256ss rng, SimplexNoise noise, int numPlates, SimulationState state)
     {
         var gs = state.GridSize;
         var cellCount = gs * gs;
@@ -153,7 +143,7 @@ public sealed class PlanetGenerator(uint seed)
         }
 
         // Final plate assignment
-        AssignNearestPlate(centersLat, centersLon, state);
+        AssignNearestPlate(centersLat, centersLon, state, noise);
 
         var areaCount = new double[numPlates];
         for (var i = 0; i < cellCount; i++) areaCount[state.PlateMap[i]]++;
@@ -175,20 +165,29 @@ public sealed class PlanetGenerator(uint seed)
         return plates;
     }
 
-    private static void GenerateHeightMap(SimplexNoise noise, SimulationState state)
+    /// <summary>
+    /// Before plate tectonics: crust scattered by noise, ignoring plates. The edges of each patch
+    /// are under water, so the patches cover more than the land they produce.
+    /// </summary>
+    private static bool[] BuildNoiseMask(SimplexNoise noise, SimulationState state)
     {
+        const double scale = 2.0;
+        const double oceanicFraction = 0.55;
         var gs = state.GridSize;
-        const double scale = 3.0;
+        var values = new float[state.CellCount];
         Parallel.For(0, gs, row =>
         {
             var lat = RowToLat(row, gs);
             for (var col = 0; col < gs; col++)
             {
-                var lon = ColToLon(col, gs);
-                var (nx, ny, nz) = LatLonToXYZ(lat, lon);
-                state.HeightMap[row * gs + col] = (float)noise.Fbm(nx * scale, ny * scale, nz * scale, 4);
+                var (x, y, z) = LatLonToXYZ(lat, ColToLon(col, gs));
+                values[row * gs + col] = (float)noise.Fbm(x * scale, y * scale, z * scale, 6);
             }
         });
+        var level = FindSeaLevel(values, oceanicFraction);
+        var continental = Array.ConvertAll(values, v => v > level);
+        ContinentShaper.FillSmallSeas(state, continental);
+        return continental;
     }
 
     /// <summary>
@@ -197,11 +196,11 @@ public sealed class PlanetGenerator(uint seed)
     /// </summary>
     internal const float ContinentalPlateSkipFraction = 0.12f;
 
-    /// <summary>BF-2: Minimum continental area as a fraction of plate cells (was 0.10).</summary>
-    internal const float ContinentalAreaFractionMin = 0.20f;
+    /// <summary>Minimum continental area as a fraction of the plate, including submerged margins.</summary>
+    internal const float ContinentalAreaFractionMin = 0.28f;
 
-    /// <summary>BF-2: Maximum continental area as a fraction of plate cells (was 0.38).</summary>
-    internal const float ContinentalAreaFractionMax = 0.48f;
+    /// <summary>Maximum continental area as a fraction of the plate, including submerged margins.</summary>
+    internal const float ContinentalAreaFractionMax = 0.55f;
 
     /// <summary>
     /// Plates at or above this share of the globe may receive a second continental seed.
@@ -209,11 +208,11 @@ public sealed class PlanetGenerator(uint seed)
     internal const double LargePlateAreaThreshold = 0.08;
 
     /// <summary>
-    /// Plate-tectonic-era continental mask: seeds in plate interiors, flood-filled within plate ID.
+    /// Plate-tectonic-era continental mask: seeds in plate interiors, grown within plate ID.
     /// Large plates may receive two terranes.
     /// </summary>
     private static bool[] BuildContinentalMask(
-        Xoshiro256ss rng, List<PlateInfo> plates, SimulationState state, out int terraneCount)
+        Xoshiro256ss rng, SimplexNoise noise, List<PlateInfo> plates, SimulationState state)
     {
         var gs = state.GridSize;
         var cellCount = state.CellCount;
@@ -221,9 +220,9 @@ public sealed class PlanetGenerator(uint seed)
         Array.Clear(state.SutureMap);
         var isBoundary = ComputePlateBoundaryMask(state.PlateMap, gs);
         var isContinental = new bool[cellCount];
-        var plateCellCount = new int[plates.Count];
+        var plateArea = new double[plates.Count];
         for (var i = 0; i < cellCount; i++)
-            plateCellCount[state.PlateMap[i]]++;
+            plateArea[state.PlateMap[i]] += GridGeometry.RowWeight(i / gs, gs);
 
         ushort nextTerraneId = 1;
         foreach (var plate in plates)
@@ -241,9 +240,9 @@ public sealed class PlanetGenerator(uint seed)
                 var areaFraction = rng.NextFloat(ContinentalAreaFractionMin, ContinentalAreaFractionMax);
                 // Second seed on a large plate is smaller so the two terranes do not fuse at gen.
                 if (s > 0) areaFraction *= 0.55f;
-                var targetCells = Math.Max(1, (int)(plateCellCount[plate.Id] * areaFraction));
-                var domain = GrowContinentalDomain(
-                    seed, plate.Id, targetCells, state.PlateMap, gs, isBoundary, isContinental);
+                var domain = ContinentShaper.Grow(
+                    seed, plateArea[plate.Id] * areaFraction, gs, noise,
+                    i => state.PlateMap[i] == plate.Id && !isBoundary[i] && !isContinental[i]);
                 if (domain.Count == 0) continue;
 
                 var terraneId = nextTerraneId++;
@@ -255,13 +254,13 @@ public sealed class PlanetGenerator(uint seed)
             }
         }
 
-        terraneCount = nextTerraneId - 1;
+        ContinentShaper.FillSmallSeas(state, isContinental);
         return isContinental;
     }
 
     /// <summary>
     /// One-time Hadean→plate-tectonic transition: repartition cross-plate Simplex crust into
-    /// plate-interior continental terranes (metre-space heights). Preserves P1 stagnant-lid
+    /// plate-interior continental terranes. Preserves P1 stagnant-lid
     /// generation, then couples crust before advection can shred it.
     /// </summary>
     internal static void ApplyPlateTectonicsOnsetTransition(
@@ -269,85 +268,15 @@ public sealed class PlanetGenerator(uint seed)
         double timeMa = SimulationPlanetConfig.DefaultPlateTectonicsOnsetMa)
     {
         var rng = new Xoshiro256ss(seed ^ 0x0BF2_0001u);
-        var mask = BuildContinentalMask(rng, plates, state, out _);
-        var isBoundary = ComputePlateBoundaryMask(state.PlateMap, state.GridSize);
-
-        const float continentalFloorM = 250f;
-        const float oceanicCeilingM = -400f;
-        const float continentalCrustKm = 35f;
-        const float oceanicCrustKm = 7f;
-
+        var noise = new SimplexNoise(rng);
+        var mask = BuildContinentalMask(rng, noise, plates, state);
         for (var i = 0; i < state.CellCount; i++)
-        {
-            var continental = mask[i] && !isBoundary[i];
-            if (continental != TectonicEngine.IsContinental(state, i)) state.RockAgeMap[i] = (float)timeMa;
-            if (continental)
-            {
-                // Keep existing elevated crust when possible; otherwise raise to continental floor.
-                state.HeightMap[i] = state.HeightMap[i] > continentalFloorM
-                    ? state.HeightMap[i]
-                    : continentalFloorM + Math.Max(0f, state.HeightMap[i] * 0.05f);
-                state.CrustThicknessMap[i] = continentalCrustKm;
-                state.RockTypeMap[i] = (byte)RockType.IGN_GRANITE;
-            }
-            else
-            {
-                // Submerge boundary and non-mask cells so advection gaps stay oceanic.
-                if (state.HeightMap[i] > oceanicCeilingM)
-                    state.HeightMap[i] = oceanicCeilingM;
-                state.CrustThicknessMap[i] = oceanicCrustKm;
-                state.RockTypeMap[i] = (byte)RockType.IGN_BASALT;
-                if (!mask[i])
-                    state.TerraneMap[i] = 0;
-            }
-        }
+            if (mask[i] != TectonicEngine.IsContinental(state, i)) state.RockAgeMap[i] = (float)timeMa;
+        ContinentShaper.Apply(state, mask, noise);
 
         ConsolidateLandPlateCoherence(state);
         GridSeamSync.SyncAntimeridian(state);
         PlateProperties.Update(state, plates);
-    }
-
-    /// <summary>
-    /// Assign noise heights from a plate-coupled continental mask; boundaries remain oceanic.
-    /// </summary>
-    private static void GeneratePlateCoupledHeightMap(SimplexNoise noise, bool[] isContinental, SimulationState state)
-    {
-        var gs = state.GridSize;
-        const double scale = 3.0;
-        var isBoundary = ComputePlateBoundaryMask(state.PlateMap, gs);
-
-        Parallel.For(0, gs, row =>
-        {
-            var lat = RowToLat(row, gs);
-            for (var col = 0; col < gs; col++)
-            {
-                var i = row * gs + col;
-                var lon = ColToLon(col, gs);
-                var (nx, ny, nz) = LatLonToXYZ(lat, lon);
-                var perturbation = noise.Fbm(nx * scale, ny * scale, nz * scale, 4);
-
-                if (isBoundary[i] || !isContinental[i])
-                    state.HeightMap[i] = (float)(-0.25 - 0.55 * Math.Abs(perturbation));
-                else
-                    state.HeightMap[i] = (float)(0.25 + 0.55 * Math.Abs(perturbation));
-            }
-        });
-    }
-
-    /// <summary>
-    /// Re-assert oceanic vs continental signs after sea-level normalization.
-    /// </summary>
-    private static void EnforcePlateCoupledHeights(SimulationState state, bool[] isContinental, bool[] isBoundary)
-    {
-        const float continentalMin = 0.05f;
-        const float oceanicMax = -0.05f;
-        for (var i = 0; i < state.CellCount; i++)
-        {
-            if (isContinental[i] && !isBoundary[i])
-                state.HeightMap[i] = Math.Max(state.HeightMap[i], continentalMin);
-            else
-                state.HeightMap[i] = Math.Min(state.HeightMap[i], oceanicMax);
-        }
     }
 
     private static bool[] ComputePlateBoundaryMask(ushort[] plateMap, int gs)
@@ -437,40 +366,6 @@ public sealed class PlanetGenerator(uint seed)
         return bestCell;
     }
 
-    private static HashSet<int> GrowContinentalDomain(
-        int seed, int plateId, int targetCells, ushort[] plateMap, int gs, bool[] isBoundary,
-        bool[]? alreadyContinental = null)
-    {
-        var domain = new HashSet<int>();
-        if (targetCells <= 0 || isBoundary[seed] || plateMap[seed] != plateId)
-            return domain;
-        if (alreadyContinental != null && alreadyContinental[seed])
-            return domain;
-
-        var queue = new Queue<int>();
-        queue.Enqueue(seed);
-        domain.Add(seed);
-
-        while (queue.Count > 0 && domain.Count < targetCells)
-        {
-            var cell = queue.Dequeue();
-            var row = cell / gs;
-            var col = cell % gs;
-
-            foreach (var ni in GetNeighborIndices(row, col, gs))
-            {
-                if (domain.Contains(ni)) continue;
-                if (plateMap[ni] != plateId || isBoundary[ni]) continue;
-                if (alreadyContinental != null && alreadyContinental[ni]) continue;
-                domain.Add(ni);
-                queue.Enqueue(ni);
-                if (domain.Count >= targetCells) break;
-            }
-        }
-
-        return domain;
-    }
-
     private static double FindSeaLevel(float[] heightMap, double targetFraction)
     {
         double lo = -1, hi = 1;
@@ -483,38 +378,6 @@ public sealed class PlanetGenerator(uint seed)
             if ((double)below / total < targetFraction) lo = mid; else hi = mid;
         }
         return (lo + hi) / 2;
-    }
-
-    private static void NormaliseHeightMap(float[] heightMap, double seaLevel)
-    {
-        for (var i = 0; i < heightMap.Length; i++)
-            heightMap[i] -= (float)seaLevel;
-    }
-
-    private static void ClassifyPlatesAndCrust(List<PlateInfo> plates, SimulationState state)
-    {
-        var cellCount = state.CellCount;
-
-        // Convert noise-unit heights to metre-scale by applying isostatic equilibrium.
-        // Use the sign of each cell's noise height (positive = above sea level = continental crust,
-        // negative = below sea level = oceanic crust) so that the correct equilibrium depth is
-        // applied even when most plates ended up with average heights < 0.
-        // The noise perturbation (±NoiseAmplitudeM) preserves topographic variation within each domain.
-        const double oceanicCrustKm   = 7.0;    // typical oceanic crust thickness (km)
-        const double continentalCrustKm = 35.0; // typical continental crust thickness (km)
-        const double noiseAmplitudeM  = 500.0;  // noise perturbation amplitude (m)
-        for (var i = 0; i < cellCount; i++)
-        {
-            var h = state.HeightMap[i]; // normalized noise: negative = ocean, positive = land
-            var crustKm = h < 0 ? oceanicCrustKm : continentalCrustKm;
-            var eq = TectonicEngine.EquilibriumHeight(crustKm);
-            state.HeightMap[i] = (float)(eq + h * noiseAmplitudeM);
-            state.CrustThicknessMap[i] = (float)crustKm;
-            state.RockTypeMap[i] = (byte)(h < 0 ? RockType.IGN_BASALT : RockType.IGN_GRANITE);
-            // Rock ages are deposition times in Ma; everything starts with the planet.
-            state.RockAgeMap[i] = (float)SimClock.INITIAL_TIME;
-        }
-        PlateProperties.Update(state, plates);
     }
 
     /// <summary>

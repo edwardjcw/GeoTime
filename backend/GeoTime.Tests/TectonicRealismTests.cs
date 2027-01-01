@@ -48,6 +48,28 @@ public class TectonicRealismTests
     }
 
     [Fact]
+    public void PlateMotionDoesNotWearContinentsAway()
+    {
+        // Thin continental edges used to sink with the ocean floor, which lost over a quarter of
+        // the crust in 2 Ga and drowned most of the land.
+        double Excess(SimulationState s)
+        {
+            double sum = 0;
+            for (var i = 0; i < s.CellCount; i++)
+                sum += AreaWeight(i, s.GridSize) * (s.CrustThicknessMap[i] - 7);
+            return sum;
+        }
+        var ratios = new[] { 1u, 7u, 42u }.AsParallel().Select(seed =>
+        {
+            var (state, engine, _) = NewPlanet(seed, 128);
+            var before = Excess(state);
+            for (var t = -2000; t < 0; t += 20) engine.Tick(t, 20);
+            return Excess(state) / before;
+        }).ToList();
+        Assert.InRange(ratios.Average(), 0.85, 1.3);
+    }
+
+    [Fact]
     public void SmallTicksMovePlatesAsFarAsLargeOnes()
     {
         // One plate turning about the pole: a marker on the equator must travel rate × time.

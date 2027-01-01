@@ -84,7 +84,13 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     private const double OCEANIC_OVERLAP_UPLIFT_PER_MA = 10.0;
 
     /// <summary>Crust thicker than this (km) is too weak to hold itself up and spreads sideways.</summary>
-    private const float SPREADING_CRUST_KM = 40f;
+    private const float SPREADING_CRUST_KM = 34f;
+
+    /// <summary>
+    /// How much steeper a torn margin may stay than a generated one. At 1, every rift would drain
+    /// so much crust into shelves that the continents slowly drown.
+    /// </summary>
+    private const float TORN_MARGIN_STEEPNESS = 1.5f;
 
     /// <summary>Time (Ma) for over-thickened crust to spread out, as Tibet is doing today.</summary>
     private const double CRUST_SPREADING_TIME_MA = 25.0;
@@ -117,7 +123,7 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     internal const double CONTINENTAL_PLATE_AREA_FRACTION = 0.15;
 
     /// <summary>Thickness (km) at which an arc stops growing, and its growth rate per °/Ma of closing speed.</summary>
-    private const float MATURE_ARC_CRUST_KM = 35f;
+    private const float MATURE_ARC_CRUST_KM = 31f;
     private const double ARC_GROWTH_KM_PER_MA = 0.5;
 
     /// <summary>Longest plate step in cells; longer ticks are split so collisions are not jumped over.</summary>
@@ -129,6 +135,9 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
 
     /// <summary>Least time between supercontinent breakups (Ma).</summary>
     private const double MIN_BREAKUP_INTERVAL_MA = 10.0;
+
+    /// <summary>How far a rift strays from a straight line, in planet radii.</summary>
+    private const double RIFT_WAVINESS = 0.35;
 
     /// <summary>Least time between new plates forming at rifts (Ma).</summary>
     private const double MIN_NUCLEATION_INTERVAL_MA = 40.0;
@@ -428,11 +437,13 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
                 uplift[i] = (float)(CONTINENTAL_OVERLAP_UPLIFT_PER_MA * elapsedMa);
                 addedCrust[i] = state.CrustThicknessMap[under[i]];
                 newSuture[i] = true;
+                return;
             }
-            else if (IsContinental(state, src[i]))
-            {
+            // Only plain ocean crust sinks. Anything thicker (arcs, the thin outer edge of a
+            // continent) is scraped off onto the plate above, or continents would waste away.
+            addedCrust[i] = Math.Max(0, state.CrustThicknessMap[under[i]] - GAP_CRUST_KM);
+            if (IsContinental(state, src[i]))
                 uplift[i] = (float)(OCEANIC_OVERLAP_UPLIFT_PER_MA * elapsedMa);
-            }
         });
 
         // Rock and everything lying on it travels with the plate; rifts get bare new ocean floor.
@@ -512,17 +523,21 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     }
 
     /// <summary>
-    /// Let crust above <see cref="SPREADING_CRUST_KM"/> flow into thinner neighbours. Volume is
-    /// conserved, so land lost where continents overlap returns as they widen again, and
-    /// plateaus sink back instead of staying at full height for ever.
+    /// Let weak crust flow sideways: crust above <see cref="SPREADING_CRUST_KM"/> into thinner
+    /// neighbours, and continental edges steeper than <see cref="ContinentShaper.MarginCrust"/>
+    /// (times <see cref="TORN_MARGIN_STEEPNESS"/>) out over the sea floor, which gives the coasts
+    /// of a torn continent their shelves. Volume is conserved, so land lost where continents
+    /// overlap returns as they widen again, and plateaus sink back instead of staying at full
+    /// height for ever.
     /// </summary>
-    private static void SpreadThickCrust(SimulationState state, double deltaMa)
+    internal static void SpreadThickCrust(SimulationState state, double deltaMa)
     {
         var gs = state.GridSize;
         var crust = state.CrustThicknessMap;
-        // A quarter of the excess per neighbour per pass at most; long steps take several passes.
+        var northKm = Math.PI * GridGeometry.EarthRadiusKm / gs;
+        // An eighth of the excess per neighbour per pass at most; long steps take several passes.
         var passes = (int)Math.Clamp(Math.Ceiling(deltaMa / CRUST_SPREADING_TIME_MA * 2), 1, 8);
-        var share = (float)(Math.Min(1, deltaMa / CRUST_SPREADING_TIME_MA / passes) / 4);
+        var share = (float)(Math.Min(1, deltaMa / CRUST_SPREADING_TIME_MA / passes) / 8);
         for (var pass = 0; pass < passes; pass++)
         {
             var before = (float[])crust.Clone();
@@ -532,10 +547,20 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
                 {
                     var i = row * gs + col;
                     float here = before[i], change = 0;
-                    if (row > 0) change += Flow(here, before[i - gs]);
-                    if (row < gs - 1) change += Flow(here, before[i + gs]);
-                    change += Flow(here, before[row * gs + (col - 1 + gs) % gs]);
-                    change += Flow(here, before[row * gs + (col + 1) % gs]);
+                    for (var dr = -1; dr <= 1; dr++)
+                    {
+                        if (row + dr < 0 || row + dr >= gs) continue;
+                        // Both cells of a pair must use the same distance, or volume would leak.
+                        var eastKm = 2 * northKm * GridGeometry.RowWeight(dr < 0 ? row - 1 : row, gs);
+                        for (var dc = -1; dc <= 1; dc++)
+                        {
+                            if (dr == 0 && dc == 0) continue;
+                            var there = before[(row + dr) * gs + (col + dc + gs) % gs];
+                            if (here < PlateAdvector.ContinentalCrustKm && there < PlateAdvector.ContinentalCrustKm) continue;
+                            var km = Math.Sqrt(dr * dr * northKm * northKm + dc * dc * eastKm * eastKm);
+                            change += Flow(here, there, (float)(km * TORN_MARGIN_STEEPNESS));
+                        }
+                    }
                     if (change != 0) crust[i] = here + change;
                 }
             });
@@ -545,8 +570,20 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         Parallel.For(0, crust.Length, i => crust[i] = Math.Min(crust[i], MAX_CRUST_KM));
 
         // Net gain from one neighbour: excess runs from the thicker side to the thinner.
-        float Flow(float here, float there)
-            => share * (Math.Max(0, there - SPREADING_CRUST_KM) - Math.Max(0, here - SPREADING_CRUST_KM));
+        float Flow(float here, float there, float km)
+        {
+            var change = Math.Max(0, there - SPREADING_CRUST_KM) - Math.Max(0, here - SPREADING_CRUST_KM);
+            // Two cells on a settled margin are as far apart as their thicknesses say. If they are
+            // nearer, the edge is too steep. Sea floor counts as the outer edge.
+            var apart = Math.Abs(ContinentShaper.MarginDistanceKm(there) - ContinentShaper.MarginDistanceKm(here));
+            if (apart > km)
+            {
+                var step = Math.Clamp(there, PlateAdvector.ContinentalCrustKm, SPREADING_CRUST_KM)
+                           - Math.Clamp(here, PlateAdvector.ContinentalCrustKm, SPREADING_CRUST_KM);
+                change += step * (1 - km / apart);
+            }
+            return share * change;
+        }
     }
 
     /// <summary>Raise terrain, tapering off towards <see cref="MAX_MOUNTAIN_HEIGHT_M"/>.</summary>
@@ -588,7 +625,9 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
                 if (IsSubducting(state, b))
                 {
                     state.HeightMap[ci] = Math.Max(MIN_TRENCH_DEPTH_M, state.HeightMap[ci] - (float)(50 * deltaMa));
-                    state.CrustThicknessMap[ci] = Math.Max(3, state.CrustThicknessMap[ci] - (float)(0.5 * deltaMa));
+                    // Thicker crust is not consumed here; see AdvectPlates.
+                    if (state.CrustThicknessMap[ci] <= GAP_CRUST_KM)
+                        state.CrustThicknessMap[ci] = Math.Max(3, state.CrustThicknessMap[ci] - (float)(0.5 * deltaMa));
                 }
                 else if (state.CrustThicknessMap[ci] < MATURE_ARC_CRUST_KM)
                 {
@@ -990,7 +1029,7 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     /// <summary>
     /// Collisions only ever reduce the number of plates, so without rifting the planet would end
     /// up as one immobile plate. When fewer than two thirds of the original plates remain, split the
-    /// largest along a great circle through its centre and send the halves apart.
+    /// largest along a wavy line through its centre and send the halves apart.
     /// </summary>
     private void MaybeBreakUpSupercontinent(SimulationState state, double timeMa)
     {
@@ -1011,10 +1050,14 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
 
         var gs = state.GridSize;
         var split = new List<int>();
+        var rift = new SimplexNoise(new Xoshiro256ss((uint)_rng.NextInt(1, int.MaxValue - 1)));
         for (var i = 0; i < state.CellCount; i++)
-            if (state.PlateMap[i] == parent.Id
-                && Vector3D.Dot(UnitVector(RowToLat(i / gs, gs), ColToLon(i % gs, gs)), n) > 0)
-                split.Add(i);
+        {
+            if (state.PlateMap[i] != parent.Id) continue;
+            var u = UnitVector(RowToLat(i / gs, gs), ColToLon(i % gs, gs));
+            var bend = RIFT_WAVINESS * rift.Fbm(u.X * 1.5, u.Y * 1.5, u.Z * 1.5, 5);
+            if (Vector3D.Dot(u, n) > bend) split.Add(i);
+        }
         if (split.Count == 0 || split.Count >= state.PlateMap.Count(p => p == parent.Id)) return;
 
         // Parent's motion plus a rotation about c × n, which carries the centre towards n.

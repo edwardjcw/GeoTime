@@ -289,6 +289,11 @@ app.MapGet("/api/diagnostics/session", (SessionPerformanceLogger perfLog) =>
     Results.Ok(new { logPath = perfLog.LogPath })
 ).WithName("GetDiagnosticsSession");
 
+// How Earth-like the terrain is; used by tools/realism.mjs.
+app.MapGet("/api/diagnostics/terrain", (SimulationOrchestrator sim) =>
+    Results.Ok(GeoTime.Core.Services.TerrainMetrics.Measure(sim.State))
+).WithName("GetTerrainMetrics");
+
 app.MapPost("/api/diagnostics/client-event", (ClientPerfEventRequest req, SessionPerformanceLogger perfLog) =>
 {
     var payload = req.Data.HasValue ? (object)req.Data.Value : new { };

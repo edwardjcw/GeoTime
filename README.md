@@ -107,6 +107,7 @@ npm run dev        # Start dev server (connects to backend at localhost:5000)
 npm run build      # Production build (tsc + vite)
 npm run typecheck  # Type-check the app and the E2E tests
 npm run test       # Run unit tests (Vitest)
+npm run realism -- --out <folder>  # Measure and photograph reference planets
 npx playwright test --reporter=list  # Run E2E tests (Playwright)
 ```
 

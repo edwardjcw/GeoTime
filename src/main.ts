@@ -145,7 +145,6 @@ function showStateBundle(bundle: api.StateBundle): void {
   renderer.updateBiomeBaseMap(
     bundle.temperatureMap,
     bundle.precipitationMap,
-    bundle.heightMap,
     GRID_SIZE,
   );
 }
@@ -246,6 +245,12 @@ function seedFromURL(): number | null {
     if (val > 0 && val <= 0xffff_fffe) return val;
   }
   return null;
+}
+
+/** Starting camera from `#view=lat,lon,distance` (degrees; globe radius = 1), if given. */
+function applyViewFromURL(): void {
+  const match = window.location.hash.match(/view=(-?[\d.]+),(-?[\d.]+),([\d.]+)/);
+  if (match) renderer.setCameraView(Number(match[1]), Number(match[2]), Number(match[3]));
 }
 
 /** Waits between attempts to reach the backend at startup (ms). */
@@ -1654,4 +1659,5 @@ onResize();
 // ── Startup ─────────────────────────────────────────────────────────────────
 // Last, so that everything above is initialised. The sim loop starts by itself
 // once the planet has loaded.
+applyViewFromURL();
 void startSession();

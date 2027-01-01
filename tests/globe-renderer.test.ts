@@ -18,6 +18,7 @@ vi.mock('three', async (importActual) => {
 });
 
 const { GlobeRenderer } = await import('../src/render/globe-renderer');
+const { displacementGlsl } = await import('../src/render/shaders/globe');
 
 const GRID = 4;
 const heights = (value: number) => new Float32Array(GRID * GRID).fill(value);
@@ -52,13 +53,31 @@ describe('GlobeRenderer', () => {
     for (const t of textures) expect(t.image.data).toBe(latest);
   });
 
-  it('draws the water on the terrain mesh, so sea floor cannot poke through', () => {
-    const all = meshes(globe);
-    const water = all.find((m) => m.material instanceof THREE.MeshPhongMaterial)!;
-    const terrain = all.find((m) => m.material instanceof THREE.ShaderMaterial)!;
-    expect(water.geometry).toBe(terrain.geometry);
-    const { position, normal } = terrain.geometry.attributes;
+  it('displaces terrain and overlays alike, with the sea surface at sea level', () => {
+    const materials = meshes(globe).map((m) => m.material as THREE.ShaderMaterial);
+    for (const m of materials) {
+      expect(m.vertexShader).toContain(displacementGlsl);
+      expect(m.uniforms.uDisplacementScale.value).toBe(materials[0].uniforms.uDisplacementScale.value);
+    }
+    expect(displacementGlsl).toMatch(/max\(texture2D\(uHeightMap, uv\)\.r, 0\.0\)/);
+    const { position, normal } = meshes(globe)[0].geometry.attributes;
     expect(normal.array).toEqual(position.array);
+  });
+
+  it('colours sea cells too, so coasts do not blend towards black', () => {
+    const n = GRID * GRID;
+    globe.updateBiomeBaseMap(new Float32Array(n).fill(25), new Float32Array(n).fill(2000), GRID);
+    const terrain = meshes(globe)[0].material as THREE.ShaderMaterial;
+    const { data } = (terrain.uniforms.uBiomeBase.value as THREE.DataTexture).image;
+    for (let i = 0; i < n; i++) expect(data![i * 4 + 3]).toBeGreaterThan(0);
+  });
+
+  it('places the camera above a given point, looking at the globe', () => {
+    globe.setCameraView(30, 90, 2);
+    const { position } = globe.getCamera();
+    expect(position.x).toBeCloseTo(0);
+    expect(position.y).toBeCloseTo(1);
+    expect(position.z).toBeCloseTo(Math.sqrt(3));
   });
 
   it('releases every texture, material and geometry on dispose', () => {
