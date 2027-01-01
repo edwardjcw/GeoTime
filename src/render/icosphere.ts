@@ -24,6 +24,48 @@ const ICO_FACES: [number, number, number][] = [
   [4, 9, 5], [2, 4, 11], [6, 2, 10], [8, 6, 7], [9, 8, 1],
 ];
 
+type Vec3 = [number, number, number];
+
+const dot = (a: Vec3, b: Vec3): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a: Vec3, b: Vec3): Vec3 =>
+  [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const unit = (v: Vec3): Vec3 => {
+  const length = Math.hypot(...v);
+  return [v[0] / length, v[1] / length, v[2] / length];
+};
+
+/**
+ * Distance from the centre to the mesh of {@link createIcosphere} in a direction, when every vertex
+ * is moved out to `radiusAt(vertex)`. Triangles are flat, so between vertices this differs from
+ * `radiusAt(direction)`.
+ */
+export function icosphereRadius(
+  direction: Vec3, subdivisions: number, radiusAt: (vertex: Vec3) => number,
+): number {
+  const d = unit(direction);
+  // How far inside the triangle the direction points: positive when it passes through.
+  const inside = ([a, b, c]: Vec3[]): number =>
+    Math.min(dot(cross(a, b), d), dot(cross(b, c), d), dot(cross(c, a), d));
+  const within = (triangles: Vec3[][]): Vec3[] =>
+    triangles.reduce((best, t) => (inside(t) > inside(best) ? t : best));
+
+  const corners = ICO_VERTICES.map(unit);
+  let triangle = within(ICO_FACES.map((face) => face.map((i) => corners[i])));
+  for (let s = 0; s < subdivisions; s++) {
+    const [v0, v1, v2] = triangle;
+    const mid = (p: Vec3, q: Vec3): Vec3 => unit([p[0] + q[0], p[1] + q[1], p[2] + q[2]]);
+    const a = mid(v0, v1), b = mid(v1, v2), c = mid(v2, v0);
+    triangle = within([[v0, a, c], [v1, b, a], [v2, c, b], [a, b, c]]);
+  }
+
+  const [p, q, r] = triangle.map((v): Vec3 => {
+    const radius = radiusAt(v);
+    return [v[0] * radius, v[1] * radius, v[2] * radius];
+  });
+  const normal = cross([q[0] - p[0], q[1] - p[1], q[2] - p[2]], [r[0] - p[0], r[1] - p[1], r[2] - p[2]]);
+  return dot(normal, p) / dot(normal, d);
+}
+
 /**
  * Create an icosphere by subdividing a regular icosahedron and projecting
  * all vertices onto the unit sphere.

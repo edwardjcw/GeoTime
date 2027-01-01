@@ -225,7 +225,7 @@ public class ReliefTests
     }
 
     [Fact]
-    public void OceanFloorStaysYoungAndLandKeepsItsShare()
+    public void OceanFloorStaysYoungAndCrustStaysInBalance()
     {
         var results = new[] { 7u, 42u }.AsParallel().Select(seed =>
         {
@@ -243,25 +243,170 @@ public class ReliefTests
             double Crust() => Enumerable.Range(0, state.CellCount)
                 .Sum(i => GridGeometry.RowWeight(i / Gs, Gs) * (state.CrustThicknessMap[i] - 7));
             var before = Crust();
-            var land = new List<double>();
             for (var t = -2000; t < 0; t += 10)
             {
                 tectonic.Tick(t, 10);
                 surface.Tick(t, 10);
-                if (t % 100 == 0) land.Add(GeoTime.Core.Services.TerrainMetrics.Measure(state).LandFraction);
             }
             var ages = Enumerable.Range(0, state.CellCount).Where(i => state.CrustThicknessMap[i] < 10)
                 .Select(i => -10 - state.RockAgeMap[i]).Order().ToList();
-            return (crust: Crust() / before, land: land.Average(), age: ages[ages.Count / 2]);
+            return (crust: Crust() / before, age: ages[ages.Count / 2]);
         }).ToList();
 
         Assert.All(results, r =>
         {
-            // Arcs make about as much continent as sinking sediment takes away. This even, rather dry
-            // climate erodes less than the real one, so crust grows somewhat.
+            // What arcs add and sinking sediment takes away are of the same order.
             Assert.InRange(r.crust, 0.7, 1.7);
-            Assert.InRange(r.land, 0.2, 0.42);
-            Assert.InRange(r.age, 5, 150); // Earth's median is about 60 Ma
+            Assert.InRange(r.age, 5, 180); // floor older than that is dense enough to sink
         });
+    }
+
+    /// <summary>Edge length of thick crust in cells, its area, and the number of separate pieces.</summary>
+    private static (int edge, double area, int pieces) Shape(float[] crust, int gs)
+    {
+        int edge = 0, pieces = 0;
+        double area = 0;
+        var seen = new bool[crust.Length];
+        var around = new int[4];
+        for (var start = 0; start < crust.Length; start++)
+        {
+            if (crust[start] < 20) continue;
+            area += GridGeometry.RowWeight(start / gs, gs);
+            var count = GridGeometry.Neighbors4(start, gs, around);
+            for (var k = 0; k < count; k++) if (crust[around[k]] < 20) edge++;
+            if (seen[start]) continue;
+            pieces++;
+            var open = new Stack<int>([start]);
+            seen[start] = true;
+            while (open.TryPop(out var i))
+            {
+                count = GridGeometry.Neighbors4(i, gs, around);
+                for (var k = 0; k < count; k++)
+                {
+                    if (seen[around[k]] || crust[around[k]] < 20) continue;
+                    seen[around[k]] = true;
+                    open.Push(around[k]);
+                }
+            }
+        }
+        return (edge, area, pieces);
+    }
+
+    /// <summary>A round continent, 35° in radius, on a planet of otherwise bare ocean floor.</summary>
+    private static SimulationState RoundContinent(int gs, bool ownPlate)
+    {
+        var state = new SimulationState(gs);
+        for (var i = 0; i < state.CellCount; i++)
+        {
+            var (lat, lon) = GridGeometry.CellToLatLon(i, gs);
+            var inside = Math.Cos(lat * Math.PI / 180) * Math.Cos(lon * Math.PI / 180) > Math.Cos(35 * Math.PI / 180);
+            state.CrustThicknessMap[i] = inside ? 35 : 7;
+            state.PlateMap[i] = (ushort)(ownPlate && inside ? 1 : 0);
+        }
+        return state;
+    }
+
+    private static int Advance(PlateAdvector advector, SimulationState state, PlateInfo[] plates, double[] angles)
+    {
+        var moved = advector.Move(state, plates, angles).SourceOf;
+        var crust = (float[])state.CrustThicknessMap.Clone();
+        var plate = (ushort[])state.PlateMap.Clone();
+        for (var i = 0; i < moved.Length; i++)
+        {
+            state.CrustThicknessMap[i] = moved[i] < 0 ? 7 : crust[moved[i]];
+            state.PlateMap[i] = moved[i] < 0 ? (ushort)0 : plate[moved[i]];
+        }
+        return moved.Count(s => s < 0);
+    }
+
+    [Theory]
+    [InlineData(false)] // in the middle of its plate
+    [InlineData(true)]  // at the edge of it, pushing over an ocean plate
+    public void PlatesAreRigidHoweverFarTheyTravel(bool ownPlate)
+    {
+        // With nothing but motion, a continent keeps its shape. Rounding every step to the grid used
+        // to tear this one into dozens of pieces.
+        const int Gs = 128;
+        var state = RoundContinent(Gs, ownPlate);
+        var before = Shape(state.CrustThicknessMap, Gs);
+        PlateInfo[] plates =
+        [
+            new() { Id = 0, AngularVelocity = new AngularVelocity { Lat = ownPlate ? -20 : 40, Lon = 60 } },
+            new() { Id = 1, AngularVelocity = new AngularVelocity { Lat = 40, Lon = 60 } },
+        ];
+        var step = 1.3 * 2 * Math.PI / Gs;
+        var advector = new PlateAdvector(Gs);
+        for (var k = 1; k <= 1500; k++)
+        {
+            Advance(advector, state, plates, [step, step]);
+            if (k % 100 != 0) continue;
+            var now = Shape(state.CrustThicknessMap, Gs);
+            Assert.InRange(now.area / before.area, 0.95, 1.05);
+            Assert.InRange(now.pieces, 1, 3); // a cell or two may hang on by a corner only
+            // Around a pole cells are slivers, so count edges only while the continent is away from it.
+            var nearPole = Enumerable.Range(0, Gs * 6).Any(i => state.CrustThicknessMap[i] >= 20
+                || state.CrustThicknessMap[^(i + 1)] >= 20);
+            if (!nearPole) Assert.InRange(now.edge, 0, 1.5 * before.edge);
+        }
+    }
+
+    [Fact]
+    public void PlatesThatMoveTogetherNeitherPartNorOverlap()
+    {
+        const int Gs = 64;
+        var state = RoundContinent(Gs, ownPlate: true);
+        var pole = new AngularVelocity { Lat = 25, Lon = -70 };
+        PlateInfo[] plates = [new() { Id = 0, AngularVelocity = pole }, new() { Id = 1, AngularVelocity = pole }];
+        var advector = new PlateAdvector(Gs);
+        for (var k = 0; k < 300; k++) Assert.Equal(0, Advance(advector, state, plates, [0.07, 0.07]));
+    }
+
+    [Fact]
+    public void CollidingContinentsPileUpAllTheirCrust()
+    {
+        const int Gs = 96;
+        var state = new SimulationState(Gs);
+        for (var i = 0; i < state.CellCount; i++)
+        {
+            var lon = (i % Gs + 0.5) * 360 / Gs - 180;
+            state.PlateMap[i] = (ushort)(lon < 0 ? 0 : 1);
+            state.CrustThicknessMap[i] = Math.Abs(lon) < 60 ? 30 : 7;
+            state.HeightMap[i] = Math.Abs(lon) < 60 ? 500 : -4000;
+            state.RockAgeMap[i] = -50;
+        }
+        // Fast enough to travel some cells before the collision brakes them: no slab pulls here.
+        var engine = Engine(state,
+            new PlateInfo { Id = 0, Area = 0.5, AngularVelocity = new AngularVelocity { Lat = 90, Rate = 4 } },
+            new PlateInfo { Id = 1, Area = 0.5, AngularVelocity = new AngularVelocity { Lat = -90, Rate = 4 } });
+        double Continents() => Enumerable.Range(0, state.CellCount).Where(i => state.CrustThicknessMap[i] >= 20)
+            .Sum(i => GridGeometry.RowWeight(i / Gs, Gs) * state.CrustThicknessMap[i]);
+        var before = Continents();
+        // Stop before the belt reaches 70 km, where its root founders into the mantle.
+        for (var t = 1; t <= 5; t++) engine.Tick(-50 + t, 1);
+        Assert.InRange(Continents() / before, 0.99, 1.01);
+        Assert.True(state.CrustThicknessMap.Max() > 36, "the crust should have thickened where the continents met");
+    }
+
+    [Theory]
+    [InlineData(64)]
+    [InlineData(128)]
+    public void ContinentsBreakAlongOldSuturesIntoTwoWholePieces(int gs)
+    {
+        // A round continent with an old suture 15° east of its centre.
+        var state = RoundContinent(gs, ownPlate: true);
+        double Lon(int i) => GridGeometry.CellToLatLon(i, gs).lon;
+        for (var i = 0; i < state.CellCount; i++)
+            if (state.PlateMap[i] == 1 && Math.Abs(Lon(i) - 15) <= 360.0 / gs) state.SutureMap[i] = 1;
+        var engine = Engine(state, new PlateInfo { Id = 0, Area = 0.9 }, new PlateInfo { Id = 1, Area = 0.1 });
+
+        var half = engine.WeakestRift(state, 1, new Vector3D(1, 0, 0))!.Value.cells.ToHashSet();
+        var plate = Enumerable.Range(0, state.CellCount).Where(i => state.PlateMap[i] == 1).ToList();
+        if (plate.Where(half.Contains).Average(Lon) < 15) half = plate.Where(i => !half.Contains(i)).ToHashSet();
+
+        var misplaced = plate.Count(i => half.Contains(i) ? Lon(i) < 15 - 7 : Lon(i) > 15 + 7);
+        Assert.InRange(misplaced, 0, plate.Count / 20); // a cut through the middle would misplace a quarter
+        foreach (var side in new[] { true, false })
+            Assert.Equal(1, Shape([.. Enumerable.Range(0, state.CellCount)
+                .Select(i => state.PlateMap[i] == 1 && half.Contains(i) == side ? 30f : 7f)], gs).pieces);
     }
 }

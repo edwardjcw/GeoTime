@@ -665,6 +665,7 @@ public sealed class SimulationOrchestrator : IDisposable
                 w.Write(Clock.T);
                 WriteMaps(w, State);
                 WriteEngineState(w);
+                _tectonic?.SaveMotion(w); // last, so snapshots from before it existed still load
             }
             return buffer.ToArray();
         }
@@ -734,6 +735,7 @@ public sealed class SimulationOrchestrator : IDisposable
             List<StratigraphicLayer>?[]? columns = null;
             SimulationState? coarse = null;
             double[][] ticks = [], coarseTicks = [];
+            PlateAdvector? motion = null;
             if (r.ReadBoolean())
             {
                 meta = JsonSerializer.Deserialize<SnapshotMeta>(r.ReadBytes(r.ReadInt32()), SnapshotJson)
@@ -746,6 +748,7 @@ public sealed class SimulationOrchestrator : IDisposable
                     ReadMaps(r, coarse);
                     coarseTicks = [ReadTickState(r), ReadTickState(r)];
                 }
+                if (buffer.Position < buffer.Length) motion = TectonicEngine.LoadMotion(r, gridSize);
             }
 
             Clock.T = time;
@@ -759,6 +762,7 @@ public sealed class SimulationOrchestrator : IDisposable
             _tectonic.PlateTectonicsOnsetMa = PlanetConfig.PlateTectonicsOnsetMa = meta.OnsetMa;
             _tectonic.PlateMobilityRampEndMa = PlanetConfig.PlateMobilityRampEndMa = meta.RampEndMa;
             _tectonic.RestoreTickState(meta.Tectonic);
+            _tectonic.RestoreMotion(motion);
             _tectonic.Stratigraphy.ReplaceAll(columns!);
             _surface!.RestoreTickState(ticks[0]);
             _atmosphere!.RestoreTickState(ticks[1]);

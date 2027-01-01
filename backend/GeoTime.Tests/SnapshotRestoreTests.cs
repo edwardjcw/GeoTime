@@ -42,6 +42,24 @@ public class SnapshotRestoreTests
     }
 
     [Fact]
+    public void SnapshotsWithoutPlateOutlinesStillLoad()
+    {
+        // Before any plate has moved, all a snapshot says about outlines is one last byte: "none".
+        // Without that byte it is what earlier versions wrote.
+        using var sim = NewSim(32);
+        var older = sim.SerializeState()[..^1];
+        var expected = (float[])sim.State.HeightMap.Clone();
+
+        using var other = NewSim(32, 99);
+        for (var i = 0; i < 5; i++) other.AdvanceSimulation(7);
+        other.DeserializeState(older);
+        Assert.Equal(expected, other.State.HeightMap);
+        sim.AdvanceSimulation(20);
+        other.AdvanceSimulation(20);
+        Assert.Equal(sim.State.PlateMap, other.State.PlateMap);
+    }
+
+    [Fact]
     public void RestoreBringsBackColumnsEventsAndFeatures()
     {
         using var sim = NewSim(32);

@@ -59,7 +59,7 @@ describe('GlobeRenderer', () => {
       expect(m.vertexShader).toContain(displacementGlsl);
       expect(m.uniforms.uDisplacementScale.value).toBe(materials[0].uniforms.uDisplacementScale.value);
     }
-    expect(displacementGlsl).toMatch(/max\(texture2D\(uHeightMap, uv\)\.r, 0\.0\)/);
+    expect(displacementGlsl).toMatch(/max\(heightBetweenCells\(\), 0\.0\)/);
     const { position, normal } = meshes(globe)[0].geometry.attributes;
     expect(normal.array).toEqual(position.array);
   });
@@ -98,5 +98,50 @@ describe('GlobeRenderer', () => {
     expect(live.size).toBeGreaterThan(8);
     globe.dispose();
     expect(live.size).toBe(0);
+  });
+
+  it('stands at eye height on the drawn surface in first person, and sees the ground', () => {
+    const size = 64;
+    const rugged = new Float32Array(size * size).map((_, i) => 4000 * Math.sin(i * 0.37) * Math.cos(Math.floor(i / size) * 0.9));
+    globe.updateHeightMap(rugged, size);
+    const mesh = meshes(globe)[0];
+    const scale = (mesh.material as THREE.ShaderMaterial).uniforms.uDisplacementScale.value as number;
+
+    // The vertex shader, in double precision.
+    const sphere = mesh.geometry.getAttribute('position');
+    const uv = mesh.geometry.getAttribute('uv');
+    const texel = (r: number, c: number) => rugged[Math.min(size - 1, Math.max(0, r)) * size + ((c % size) + size) % size];
+    const vertex = (i: number) => {
+      const s = uv.getX(i) * size - 0.5, t = (1 - uv.getY(i)) * size - 0.5;
+      const c = Math.floor(s), r = Math.floor(t), fs = s - c, ft = t - r;
+      const h = (texel(r, c) * (1 - fs) + texel(r, c + 1) * fs) * (1 - ft)
+        + (texel(r + 1, c) * (1 - fs) + texel(r + 1, c + 1) * fs) * ft;
+      return new THREE.Vector3().fromBufferAttribute(sphere, i).multiplyScalar(1 + Math.max(0, h) * scale);
+    };
+    const index = mesh.geometry.getIndex()!;
+    const drawnRadius = (direction: THREE.Vector3) => {
+      const ray = new THREE.Ray(new THREE.Vector3(), direction);
+      const hit = new THREE.Vector3();
+      for (let f = 0; f < index.count; f += 3) {
+        const a = index.getX(f);
+        if (new THREE.Vector3().fromBufferAttribute(sphere, a).dot(direction) < 0.99) continue;
+        if (ray.intersectTriangle(vertex(a), vertex(index.getX(f + 1)), vertex(index.getX(f + 2)), false, hit)) return hit.length();
+      }
+      throw new Error('no triangle in that direction');
+    };
+
+    for (const [lat, lon] of [[10.3, 20.7], [-47.1, 179.9], [71.9, -101.3], [0.4, 91.2]]) {
+      globe.setCameraView(lat, lon, 1.02);
+      globe.render(); // enters first person
+      globe.render(); // stands on the ground
+      expect(globe.isFirstPersonMode()).toBe(true);
+      const camera = globe.getCamera();
+      const eye = camera.position.length() - drawnRadius(camera.position.clone().normalize());
+      expect(eye / scale).toBeCloseTo(1.8288, 0);
+      expect(camera.near).toBeLessThan(eye);
+      globe.setCameraView(0, 0, 3);
+      globe.render();
+    }
+    expect(globe.getCamera().far).toBe(100);
   });
 });

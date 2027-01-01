@@ -1,5 +1,61 @@
 # GeoTime — docs/status.md
 
+## Whole Continents and First-Person View (2027-01-01)
+
+Two faults found after R3 are fixed. Where this section disagrees with R3 below, this one is right. Before and after: [`images/whole-continents.png`](images/whole-continents.png). First-person view: [`images/first-person.png`](images/first-person.png).
+
+The rules were judged by physics (rigid plates, conserved crust, no dependence on cell size, published rates), not by likeness to Earth.
+
+### Why continents fell to pieces
+
+1. **Break-up (main cause).** A rule split the largest plate whenever fewer than two thirds of the first plates were left. In a test run on a 256 grid (seed 42, 1.6 Ga) it fired 57 times; the physical trigger, heat trapped under a large continent, fired 3 times. Each split ran along a random line, straight through old cratons.
+2. **Rounding.** Every move copied cells to the nearest place. With motion alone and no geology, 3,000 moves tore one round continent into 235 pieces.
+
+### Changed behaviour
+
+- **Break-up** (`TectonicEngine.WeakestRift`): a continent splits only when it is large enough to trap heat (13% of the planet, at most every 60 Ma), or when two plates are left. The tear follows weak crust such as old sutures, goes round cratons, and leaves two whole halves.
+- **Plate motion** (`PlateAdvector`): each plate keeps its exact outline in a frame that turns with it, so its shape does not wear down.
+- **Collisions** pile up exactly the crust they cover. Roots over 70 km still founder into the mantle.
+- **No dependence on cell size**: arc magma rises in a belt of fixed width (50 km, one standard deviation), and thick crust flows at a fixed rate (50 km²/Ma). Torn margins stretch at 375 km²/Ma. Arc production is back at the published 67 km²/Ma per °/Ma.
+- **First-person view**: the camera stands at eye height on the surface as drawn, and no longer hides the ground near it. Terrain heights are blended at full precision in the vertex shader. `setCameraView` can leave first person.
+- **Snapshots** also store the plate outlines. Older snapshots still load. The same seed gives a different planet than before.
+
+### Result (512 grid, seeds 42 / 7 / 1234)
+
+| | R3, today | 3 Ga ago | 2 Ga ago | 1 Ga ago | Today |
+|---|---|---|---|---|---|
+| Land | 30 / 28 / 29% | 43 / 34 / 43% | 40 / 35 / 43% | 41 / 36 / 41% | 40 / 38 / 40% |
+| Land more than 500 km from the sea | 3.3 / 4.0 / 4.3% | 52 / 47 / 54% | 43 / 45 / 51% | 41 / 35 / 46% | 35 / 30 / 40% |
+| Islands below 100,000 km² | 633 / 675 / 393 | 32 / 132 / 52 | 33 / 93 / 43 | 32 / 50 / 15 | 19 / 33 / 33 |
+| Coast, 60°N to 60°S (1,000 km) | 923 / 849 / 774 | 316 / 387 / 309 | 366 / 318 / 300 | 404 / 392 / 394 | 443 / 497 / 475 |
+| Shelf | 5.6 / 5.0 / 5.6% | 3.0 / 1.8 / 2.6% | 4.4 / 2.2 / 3.3% | 4.1 / 3.4 / 4.5% | 5.4 / 4.7 / 5.4% |
+
+Land above the 22-38% range of the plan is an outcome, not an error: it follows from how much crust and water the planet starts with. That range was taken from Earth and is no longer a goal.
+
+### Proof
+
+| Gate | Result |
+|---|---|
+| Backend tests, `GEOTIME_COMPUTE=cpu` and `auto` | 604/604 each |
+| `npm run typecheck`, `npm run build` | pass |
+| Vitest | 505/505 |
+| Playwright, two shards | 116/116 |
+| 1 Ma tick at 512, last commit and now in turn | mean 153-161 ms (was 141-150), median 127-132 ms (was 113-122) |
+
+New tests: plates stay rigid over 1,500 moves, plates that move together never part, collisions conserve crust, rifts follow sutures, older snapshots load, and the first-person camera stands on the drawn ground and sees it. `OceanFloorStaysYoungAndCrustStaysInBalance` no longer asks for Earth's share of land.
+
+### Risks and open points
+
+- Three test planets on one grid. At 128 and 256 cells, results are similar but not equal: plates move in steps of whole cells.
+- Step size still has some effect on a coarse grid (128, seed 7, 3.8 to 1 Ga ago): crust grows 14% with 20 Ma ticks and shrinks 7% with 5 Ma ticks. Part of that is chance, since the histories diverge. Not measured at 512.
+- Small islands are now rare. Hotspot chains in particular hardly show; not investigated.
+- Sutures never regain strength with age.
+- Close up, first-person terrain is large flat triangles under a black sky (R5).
+
+### Unreal impact
+
+No API or format change. Unreal receives the new terrain.
+
 ## Visual Realism R3 (2027-01-01)
 
 Phase R3 of [`plan-visual-realism.md`](plan-visual-realism.md) is implemented. Before and after: [`images/visual-realism-r3.png`](images/visual-realism-r3.png). Every rate below comes from published geology or climatology; the code comments name the source.
@@ -46,11 +102,12 @@ An idle range 3.5 km high falls to 1.2-1.75 km in 200 Ma, depending on rainfall.
 ### Risks and open points
 
 - Known flaw, also present before R3: in GPU mode on a busy card, a restored run can differ from the original in the last digit (`ContinuingFromASnapshotGivesTheSameHistory` fails now and then). A failed GPU call that falls back to the CPU, which rounds differently, is the likely cause but is not proven.
-- Old continents have ragged coasts, with small islands and bays, and coastal cells often lie at exactly sea level.
+- Solved since: continents broke into pieces, and first-person view was black. See the section above.
 - Simplifications: arcs use a net rate that already subtracts crust ground off by the sinking plate; the weight of water and sediment does not bend the crust; ice does not lower sea level.
 - Runoff on land averages about 200 mm/yr, below Earth's 300 or so.
 - Climate colours still have hard edges (R4). The glint is a white disc (R5).
-- Not checked: the topo overlay in the app itself (the height maps above come from the same data), frame rate on a real graphics card, and first-person mode.
+- The topo overlay works in the app and shows ridges, plains and trenches, but faintly. Its legend calls the colour of the deep plains "Shallow ocean".
+- Not checked: frame rate with the display's 60 fps limit off. It holds 60 fps on an RTX 2070.
 
 ### Unreal impact
 

@@ -4,7 +4,7 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { createIcosphere } from './icosphere';
+import { createIcosphere, icosphereRadius } from './icosphere';
 import { displacementGlsl, globeFragmentShader, globeVertexShader } from './shaders/globe';
 
 // ─── Event-layer overlay shaders (Phase D6) ──────────────────────────────────
@@ -140,6 +140,12 @@ const SUN_DIRECTION = new THREE.Vector3(5, 3, 5).normalize();
 const CAMERA_DISTANCE = 3.0;
 // Camera distance at which we enter first-person mode (globe radius = 1.0)
 const FIRST_PERSON_THRESHOLD = 1.05;
+/** Eye height of someone six feet tall, on the same scale as the terrain (globe radii). */
+const EYE_HEIGHT = 1.8288 * DISPLACEMENT_SCALE;
+/** First-person view distances (globe radii): from just below the eye to past the highest peaks' horizon. */
+const FIRST_PERSON_NEAR = EYE_HEIGHT * 0.25;
+const FIRST_PERSON_FAR = 0.5;
+const ORBIT_FAR = 100;
 
 // ─── Biome Color Lookup (Whittaker diagram) ──────────────────────────────────
 
@@ -250,8 +256,8 @@ export class GlobeRenderer {
     // ── Camera ────────────────────────────────────────────────────────────
     const aspect = container.clientWidth / container.clientHeight;
     // Near plane starts at 0.01 (orbital distance ~3) and is adjusted
-    // dynamically in render() to 0.001 when in first-person surface mode.
-    this.camera = new THREE.PerspectiveCamera(50, aspect, 0.01, 100);
+    // in render(); standing on the surface needs a much nearer one.
+    this.camera = new THREE.PerspectiveCamera(50, aspect, 0.01, ORBIT_FAR);
     this.camera.position.set(0, 0, CAMERA_DISTANCE);
 
     // ── Controls (arcball with inertia) ───────────────────────────────────
@@ -457,28 +463,16 @@ export class GlobeRenderer {
     // Detect first-person mode transition
     const dist = this.camera.position.length();
     const nowFP = dist < FIRST_PERSON_THRESHOLD;
-    if (nowFP !== this._isFirstPerson) {
-      this._isFirstPerson = nowFP;
-      if (nowFP) {
-        // Switch to wider FOV for ground-level perspective
-        this.camera.fov = 75;
-        this.enableFirstPersonControls();
-      } else {
-        // Restore orbital FOV
-        this.camera.fov = 50;
-        this.disableFirstPersonControls();
-      }
-      this._cameraChangeCb?.(nowFP);
-    }
+    this._setFirstPerson(nowFP);
 
     // Dynamically adjust near clipping plane based on camera distance to avoid
-    // depth-buffer precision issues at large distances while still allowing
-    // close surface views.  At surface level (dist ≈ 1.0), use a very small
-    // near plane; at orbit distance (dist ≥ 2), use a larger value.
-    const near = nowFP ? 0.001 : Math.max(0.01, dist * 0.01);
+    // depth-buffer precision issues at large distances. On the surface it must be nearer than
+    // the ground at the viewer's feet, or the ground disappears.
+    const near = nowFP ? FIRST_PERSON_NEAR : Math.max(0.01, dist * 0.01);
     if (Math.abs(this.camera.near - near) > near * 0.1) {
       this.camera.near = near;
     }
+    this.camera.far = nowFP ? FIRST_PERSON_FAR : ORBIT_FAR;
     this.camera.updateProjectionMatrix();
 
     this.renderer.render(this.scene, this.camera);
@@ -487,6 +481,15 @@ export class GlobeRenderer {
     if (this._windAnimActive) {
       this._animateWindParticles();
     }
+  }
+
+  private _setFirstPerson(active: boolean): void {
+    if (active === this._isFirstPerson) return;
+    this._isFirstPerson = active;
+    this.camera.fov = active ? 75 : 50; // wider at ground level
+    if (active) this.enableFirstPersonControls();
+    else this.disableFirstPersonControls();
+    this._cameraChangeCb?.(active);
   }
 
   /** Returns true when wind particle animation is running. */
@@ -511,6 +514,7 @@ export class GlobeRenderer {
 
   /** Look at the globe's centre from above a point, in degrees; distance is in globe radii. */
   setCameraView(lat: number, lon: number, distance: number): void {
+    this._setFirstPerson(false); // render() goes back to it when the new view is close enough
     const latR = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(lat, -89, 89));
     const lonR = THREE.MathUtils.degToRad(lon);
     const r = THREE.MathUtils.clamp(distance, this.controls.minDistance, this.controls.maxDistance);
@@ -958,22 +962,11 @@ export class GlobeRenderer {
       this._fpLon = ((this._fpLon + 180) % 360 + 360) % 360 - 180;
     }
 
-    // Position camera 6 feet (1.8288 m) above globe surface at (lat, lon),
-    // taking terrain elevation into account.  For ocean cells (h < 0), the
-    // surface is treated as sea level (0 m) so the user "walks on water".
+    // Stand on the surface as it is drawn: flat triangles, with the sea at sea level.
     const latR = this._fpLat * (Math.PI / 180);
     const lonR = this._fpLon * (Math.PI / 180);
-
-    let terrainH = 0;
-    if (this._fpHeightMap) {
-      const gs = this._fpHeightGridSize;
-      const row = Math.max(0, Math.min(gs - 1, Math.round((90 - this._fpLat) / 180 * gs)));
-      const col = ((Math.round(((this._fpLon + 180) / 360) * gs)) % gs + gs) % gs;
-      terrainH = Math.max(0, this._fpHeightMap[row * gs + col]); // ocean → 0 m
-    }
-
-    const PERSON_HEIGHT_M = 1.8288; // 6 feet in meters
-    const camR = 1.0 + (terrainH + PERSON_HEIGHT_M) * DISPLACEMENT_SCALE;
+    const camR = this._drawnRadius(
+      Math.cos(latR) * Math.cos(lonR), Math.sin(latR), Math.cos(latR) * Math.sin(lonR)) + EYE_HEIGHT;
     const cx = camR * Math.cos(latR) * Math.cos(lonR);
     const cy = camR * Math.sin(latR);
     const cz = camR * Math.cos(latR) * Math.sin(lonR);
@@ -997,6 +990,28 @@ export class GlobeRenderer {
 
     this.camera.up.copy(up);
     this.camera.lookAt(cx + lookDir.x, cy + lookDir.y, cz + lookDir.z);
+  }
+
+  /** Distance from the globe's centre to the drawn surface in a direction. */
+  private _drawnRadius(x: number, y: number, z: number): number {
+    return icosphereRadius([x, y, z], SUBDIVISION_LEVEL, (v) =>
+      1 + Math.max(0, this._filteredHeight(v)) * DISPLACEMENT_SCALE);
+  }
+
+  /** Height (m) as the vertex shader samples it: linear between cell centres. */
+  private _filteredHeight([x, y, z]: [number, number, number]): number {
+    const map = this._fpHeightMap;
+    if (!map) return 0;
+    const gs = this._fpHeightGridSize;
+    const s = (Math.atan2(z, x) / (2 * Math.PI) + 0.5) * gs - 0.5;
+    const t = (0.5 - Math.asin(THREE.MathUtils.clamp(y, -1, 1)) / Math.PI) * gs - 0.5;
+    const col = Math.floor(s), row = Math.floor(t);
+    const at = (r: number, c: number): number =>
+      map[THREE.MathUtils.clamp(r, 0, gs - 1) * gs + THREE.MathUtils.euclideanModulo(c, gs)];
+    const { lerp } = THREE.MathUtils;
+    return lerp(
+      lerp(at(row, col), at(row, col + 1), s - col),
+      lerp(at(row + 1, col), at(row + 1, col + 1), s - col), t - row);
   }
 
   // ── Wind animation ────────────────────────────────────────────────────────

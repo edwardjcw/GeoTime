@@ -8,9 +8,27 @@ export const displacementGlsl = /* glsl */ `
 uniform sampler2D uHeightMap;
 uniform float uDisplacementScale;
 
+float heightTexel(ivec2 cell, int size) {
+  return texelFetch(uHeightMap, ivec2((cell.x % size + size) % size, clamp(cell.y, 0, size - 1)), 0).r;
+}
+
+/**
+ * Height between cell centres. Texture units blend in steps of 1/256 cell, which on a steep slope
+ * is higher than the eyes of someone standing there, so blend at full precision instead.
+ */
+float heightBetweenCells() {
+  int size = textureSize(uHeightMap, 0).x;
+  vec2 st = uv * float(size) - 0.5;
+  ivec2 cell = ivec2(floor(st));
+  vec2 f = st - vec2(cell);
+  return mix(
+    mix(heightTexel(cell, size), heightTexel(cell + ivec2(1, 0), size), f.x),
+    mix(heightTexel(cell + ivec2(0, 1), size), heightTexel(cell + ivec2(1, 1), size), f.x), f.y);
+}
+
 /** Point above \`position\` at the terrain surface, raised by \`lift\` globe radii. */
 vec3 displaced(float lift) {
-  float height = max(texture2D(uHeightMap, uv).r, 0.0);
+  float height = max(heightBetweenCells(), 0.0);
   return position + normal * (height * uDisplacementScale + lift);
 }
 `;
