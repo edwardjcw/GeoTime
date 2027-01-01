@@ -110,12 +110,14 @@ void UGeoTimeBackendClient::FetchTerrainTile(int32 TileX, int32 TileY, int32 Lod
         TEXT("/api/unreal/terrain-tile/%d/%d/%d"), TileX, TileY, Lod);
     auto Req = MakeRequest(TEXT("GET"), Path);
     Req->OnProcessRequestComplete().BindUObject(
-        this, &UGeoTimeBackendClient::OnTerrainTileResponse);
+        this, &UGeoTimeBackendClient::OnTerrainTileResponse,
+        TileX, TileY, Lod);
     Req->ProcessRequest();
 }
 
 void UGeoTimeBackendClient::OnTerrainTileResponse(
-    FHttpRequestPtr /*Req*/, FHttpResponsePtr Res, bool bSuccess)
+    FHttpRequestPtr /*Req*/, FHttpResponsePtr Res, bool bSuccess,
+    int32 TileX, int32 TileY, int32 Lod)
 {
     if (!bSuccess || !Res.IsValid() || Res->GetResponseCode() != 200)
     {
@@ -128,7 +130,7 @@ void UGeoTimeBackendClient::OnTerrainTileResponse(
     TArray<float> Heights;
     Heights.SetNumUninitialized(NumFloats);
     FMemory::Memcpy(Heights.GetData(), Bytes.GetData(), NumFloats * sizeof(float));
-    OnTerrainTileReceived.ExecuteIfBound(Heights);
+    OnTerrainTileReceived.ExecuteIfBound(TileX, TileY, Lod, Heights);
 }
 
 // ─── Camera state ─────────────────────────────────────────────────────────────

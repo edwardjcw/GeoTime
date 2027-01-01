@@ -17,6 +17,47 @@ public sealed class Xoshiro256ss
         (_s3, _)  = SplitMix64(sm);
     }
 
+    /// <summary>Snapshot of the generator's four state words.</summary>
+    public ulong[] GetState() => [_s0, _s1, _s2, _s3];
+
+    /// <summary>Restore a state captured by <see cref="GetState"/>. Invalid states are ignored.</summary>
+    public void SetState(ulong[]? state)
+    {
+        if (state is not { Length: >= 4 } || (state[0] | state[1] | state[2] | state[3]) == 0) return;
+        (_s0, _s1, _s2, _s3) = (state[0], state[1], state[2], state[3]);
+    }
+
+    /// <summary>Number of values used by <see cref="CopyStateTo"/>.</summary>
+    public const int StateDoubles = 8;
+
+    /// <summary>
+    /// Writes the state as 32-bit halves, which a double holds exactly. (Reinterpreting the raw
+    /// 64 bits as a double could produce NaN and lose bits when serialized.)
+    /// </summary>
+    public void CopyStateTo(Span<double> dest)
+    {
+        var state = GetState();
+        for (var i = 0; i < 4; i++)
+        {
+            dest[2 * i] = (uint)(state[i] >> 32);
+            dest[2 * i + 1] = (uint)state[i];
+        }
+    }
+
+    /// <summary>Restore from <see cref="CopyStateTo"/> output. Short spans are ignored.</summary>
+    public void RestoreStateFrom(ReadOnlySpan<double> src)
+    {
+        if (src.Length < StateDoubles) return;
+        var state = new ulong[4];
+        for (var i = 0; i < 4; i++)
+        {
+            double hi = src[2 * i], lo = src[2 * i + 1];
+            if (!(hi is >= 0 and <= uint.MaxValue) || !(lo is >= 0 and <= uint.MaxValue)) return;
+            state[i] = ((ulong)(uint)hi << 32) | (uint)lo;
+        }
+        SetState(state);
+    }
+
     private static (ulong value, ulong next) SplitMix64(ulong state)
     {
         var next = state + 0x9E3779B97F4A7C15UL;

@@ -89,4 +89,8 @@ public class FeatureRegistry
 {
     public Dictionary<string, DetectedFeature> Features { get; init; } = [];
     public long LastUpdatedTick { get; set; }
+    /// <summary>Seed used for feature names, so later features are named consistently.</summary>
+    public uint PlanetSeed { get; set; }
+    /// <summary>Next unused ID number per type prefix. IDs are never reused.</summary>
+    public Dictionary<string, int> NextFeatureIndex { get; init; } = [];
 }

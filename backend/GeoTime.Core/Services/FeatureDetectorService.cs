@@ -9,9 +9,6 @@ namespace GeoTime.Core.Services;
 /// </summary>
 public sealed class FeatureDetectorService
 {
-    // Earth radius for area calculations
-    private const double EarthRadiusKm = 6371.0;
-
     // Detection thresholds
     private const float LandThresholdM   = -200f;  // height ≥ -200 m → land
     private const float MountainThresholdM = 1500f; // height ≥ 1500 m → mountain candidate
@@ -27,7 +24,7 @@ public sealed class FeatureDetectorService
 
     // Craton / orogen heuristics (P6)
     private const int   CratonInteriorMinCells = 3;    // BFS steps from plate margin
-    private const float CratonMinRockAgeMa     = 2500f; // Archean-style shield age
+    private const float CratonMinRockAgeMa     = 2500f; // Archean-style shield age (time since formation)
     private const float OrogenElevatedHeightM  = 500f;  // elevated crust at margin
     private const float CratonMinKm2           = 1_000f;
     private const float OrogenMinKm2           = 500f;
@@ -42,25 +39,32 @@ public sealed class FeatureDetectorService
     /// <summary>
     /// Run full feature detection and populate <see cref="SimulationState.FeatureRegistry"/>.
     /// </summary>
+    /// <param name="currentTimeMa">
+    /// Simulation time (Ma, negative before present), needed to turn deposition times into rock ages.
+    /// When omitted, the latest event time is used, or 0 if there are no events.
+    /// </param>
     public void Detect(
         SimulationState state,
         IReadOnlyList<PlateInfo> plates,
         IReadOnlyList<HotspotInfo> hotspots,
         IEnumerable<GeoLogEntry> events,
         uint planetSeed,
-        long currentTick)
+        long currentTick,
+        double? currentTimeMa = null)
     {
         _planetSeed = planetSeed;
-        var registry = new FeatureRegistry { LastUpdatedTick = currentTick };
+        var eventList = events as IReadOnlyCollection<GeoLogEntry> ?? events.ToList();
+        var timeMa = currentTimeMa ?? (eventList.Count > 0 ? eventList.Max(e => e.TimeMa) : 0.0);
+        var registry = new FeatureRegistry { LastUpdatedTick = currentTick, PlanetSeed = planetSeed };
 
         DetectTectonicPlates(state, plates, registry, currentTick);
         DetectLandAndOcean(state, registry, currentTick);
         DetectSutures(state, registry, currentTick);
-        DetectCratonsAndOrogens(state, plates, registry, currentTick);
+        DetectCratonsAndOrogens(state, plates, timeMa, registry, currentTick);
         DetectMountainRanges(state, registry, currentTick);
         DetectBoundaryFeatures(state, plates, registry, currentTick);
         DetectHotspotChains(hotspots, registry, currentTick);
-        DetectImpactBasins(events, registry, currentTick);
+        DetectImpactBasins(eventList, registry, currentTick);
 
         // Phase L3: hydrological and atmospheric feature detection.
         // Also populates state.RiverChannelMap for the ErosionEngine.
@@ -89,8 +93,8 @@ public sealed class FeatureDetectorService
         {
             if (pid >= plates.Count) continue;
             var plate = plates[pid];
-            var (cLat, cLon) = ComputeCentroid(cells, gs);
-            var areaKm2 = ComputeAreaKm2(cells, gs);
+            var (cLat, cLon) = GridGeometry.Centroid(cells, gs);
+            var areaKm2 = GridGeometry.AreaKm2(cells, gs);
 
             var id = MakeId(FeatureType.TectonicPlate, idx);
             var name = FeatureNameGenerator.Generate(_planetSeed, FeatureType.TectonicPlate, idx);
@@ -130,8 +134,8 @@ public sealed class FeatureDetectorService
 
             if (cells.Count == 0) continue;
 
-            var (cLat, cLon) = ComputeCentroid(cells, gs);
-            var areaKm2 = ComputeAreaKm2(cells, gs);
+            var (cLat, cLon) = GridGeometry.Centroid(cells, gs);
+            var areaKm2 = GridGeometry.AreaKm2(cells, gs);
 
             FeatureType type;
             FeatureStatus status = FeatureStatus.Active;
@@ -204,8 +208,8 @@ public sealed class FeatureDetectorService
 
             if (sutureCells.Count == 0) continue;
 
-            var (cLat, cLon) = ComputeCentroid(sutureCells, gs);
-            var areaKm2 = ComputeAreaKm2(sutureCells, gs);
+            var (cLat, cLon) = GridGeometry.Centroid(sutureCells, gs);
+            var areaKm2 = GridGeometry.AreaKm2(sutureCells, gs);
             var id = MakeId(FeatureType.Suture, sutureIdx);
             var name = FeatureNameGenerator.Generate(_planetSeed, FeatureType.Suture, sutureIdx);
             var snap = new FeatureSnapshot(tick, long.MaxValue, name, cLat, cLon, areaKm2,
@@ -251,6 +255,7 @@ public sealed class FeatureDetectorService
     private void DetectCratonsAndOrogens(
         SimulationState state,
         IReadOnlyList<PlateInfo> plates,
+        double timeMa,
         FeatureRegistry registry,
         long tick)
     {
@@ -267,15 +272,15 @@ public sealed class FeatureDetectorService
             if (state.HeightMap[i] < LandThresholdM) continue;
 
             var distCells = marginDistCells[i];
-            if (distCells > CratonInteriorMinCells && state.RockAgeMap[i] >= CratonMinRockAgeMa)
+            if (distCells > CratonInteriorMinCells && timeMa - state.RockAgeMap[i] >= CratonMinRockAgeMa)
                 cratonCandidates[i] = true;
 
             if (distCells == 0 && state.HeightMap[i] >= OrogenElevatedHeightM)
                 orogenCandidates[i] = true;
         }
 
-        RegisterClassifiedRegions(cratonCandidates, FeatureType.Craton, marginDistCells, state, gs, registry, tick);
-        RegisterClassifiedRegions(orogenCandidates, FeatureType.Orogen, marginDistCells, state, gs, registry, tick);
+        RegisterClassifiedRegions(cratonCandidates, FeatureType.Craton, marginDistCells, state, gs, timeMa, registry, tick);
+        RegisterClassifiedRegions(orogenCandidates, FeatureType.Orogen, marginDistCells, state, gs, timeMa, registry, tick);
     }
 
     /// <summary>
@@ -286,6 +291,7 @@ public sealed class FeatureDetectorService
     {
         var dist = Enumerable.Repeat(int.MaxValue, state.CellCount).ToArray();
         var queue = new Queue<int>();
+        Span<int> neighbors = stackalloc int[4];
 
         for (var i = 0; i < state.CellCount; i++)
         {
@@ -300,7 +306,7 @@ public sealed class FeatureDetectorService
             var plateId = state.PlateMap[ci];
             var nextDist = dist[ci] + 1;
 
-            foreach (var ni in Neighbors4(ci, gs))
+            foreach (var ni in neighbors[..GridGeometry.Neighbors4(ci, gs, neighbors)])
             {
                 if (state.PlateMap[ni] != plateId) continue;
                 if (dist[ni] <= nextDist) continue;
@@ -315,19 +321,10 @@ public sealed class FeatureDetectorService
     private static bool IsPlateBoundaryCell(int ci, SimulationState state, int gs)
     {
         var plateId = state.PlateMap[ci];
-        foreach (var ni in Neighbors4(ci, gs))
+        Span<int> neighbors = stackalloc int[4];
+        foreach (var ni in neighbors[..GridGeometry.Neighbors4(ci, gs, neighbors)])
             if (state.PlateMap[ni] != plateId) return true;
         return false;
-    }
-
-    private static IEnumerable<int> Neighbors4(int ci, int gs)
-    {
-        var row = ci / gs;
-        var col = ci % gs;
-        if (row > 0) yield return ci - gs;
-        if (row < gs - 1) yield return ci + gs;
-        yield return row * gs + (col - 1 + gs) % gs;
-        yield return row * gs + (col + 1) % gs;
     }
 
     private void RegisterClassifiedRegions(
@@ -336,6 +333,7 @@ public sealed class FeatureDetectorService
         int[] marginDistCells,
         SimulationState state,
         int gs,
+        double timeMa,
         FeatureRegistry registry,
         long tick)
     {
@@ -350,10 +348,10 @@ public sealed class FeatureDetectorService
             var cells = FloodFill8(start, state.HeightMap, visited, gs, i => candidates[i]);
             if (cells.Count == 0) continue;
 
-            var areaKm2 = ComputeAreaKm2(cells, gs);
+            var areaKm2 = GridGeometry.AreaKm2(cells, gs);
             if (areaKm2 < minKm2) continue;
 
-            var (cLat, cLon) = ComputeCentroid(cells, gs);
+            var (cLat, cLon) = GridGeometry.Centroid(cells, gs);
             var id = MakeId(type, idx);
             var name = FeatureNameGenerator.Generate(_planetSeed, type, idx);
             var snap = new FeatureSnapshot(tick, long.MaxValue, name, cLat, cLon, areaKm2,
@@ -367,7 +365,7 @@ public sealed class FeatureDetectorService
             feature.History.Add(snap);
             feature.Metrics["area_km2"] = areaKm2;
             feature.Metrics["cell_count"] = cells.Count;
-            feature.Metrics["mean_rock_age_ma"] = (float)cells.Average(i => state.RockAgeMap[i]);
+            feature.Metrics["mean_rock_age_ma"] = (float)cells.Average(i => timeMa - state.RockAgeMap[i]);
             feature.Metrics["mean_elevation_m"] = (float)cells.Average(i => state.HeightMap[i]);
             if (type == FeatureType.Craton)
             {
@@ -402,10 +400,10 @@ public sealed class FeatureDetectorService
 
             if (cells.Count == 0) continue;
 
-            var areaKm2 = ComputeAreaKm2(cells, gs);
+            var areaKm2 = GridGeometry.AreaKm2(cells, gs);
             if (areaKm2 < MountainMinKm2) continue;
 
-            var (cLat, cLon) = ComputeCentroid(cells, gs);
+            var (cLat, cLon) = GridGeometry.Centroid(cells, gs);
             float maxElev = cells.Max(i => state.HeightMap[i]);
             float meanElev = (float)cells.Average(i => state.HeightMap[i]);
 
@@ -496,8 +494,8 @@ public sealed class FeatureDetectorService
     {
         if (cells.Count == 0) return;
 
-        var (cLat, cLon) = ComputeCentroid(cells, gs);
-        var areaKm2 = ComputeAreaKm2(cells, gs);
+        var (cLat, cLon) = GridGeometry.Centroid(cells, gs);
+        var areaKm2 = GridGeometry.AreaKm2(cells, gs);
         var id = MakeId(type, baseIdx);
         var name = FeatureNameGenerator.Generate(_planetSeed, type, baseIdx);
         var snap = new FeatureSnapshot(tick, long.MaxValue, name, cLat, cLon, areaKm2,
@@ -533,7 +531,7 @@ public sealed class FeatureDetectorService
             for (int j = i + 1; j < hotspots.Count; j++)
             {
                 if (assigned[j]) continue;
-                double dist = GreatCircleDeg(hotspots[i].Lat, hotspots[i].Lon,
+                double dist = GridGeometry.GreatCircleDeg(hotspots[i].Lat, hotspots[i].Lon,
                                               hotspots[j].Lat, hotspots[j].Lon);
                 if (dist <= HotspotChainThresholdDeg)
                 {
@@ -542,8 +540,7 @@ public sealed class FeatureDetectorService
                 }
             }
 
-            float cLat = (float)group.Average(k => hotspots[k].Lat);
-            float cLon = (float)group.Average(k => hotspots[k].Lon);
+            var (cLat, cLon) = MeanPosition(group.Select(k => (hotspots[k].Lat, hotspots[k].Lon)));
             float meanStrength = (float)group.Average(k => hotspots[k].Strength);
 
             var id = MakeId(FeatureType.HotspotChain, chainIdx);
@@ -615,53 +612,23 @@ public sealed class FeatureDetectorService
         return result;
     }
 
-    // ── Geometry helpers ──────────────────────────────────────────────────────
+    // ── Helpers ───────────────────────────────────────────────────────────────
 
-    private static (float lat, float lon) CellToLatLon(int ci, int gs)
-    {
-        int row = ci / gs;
-        int col = ci % gs;
-        float lat = 90f - row * (180f / gs);
-        float lon = -180f + col * (360f / gs);
-        return (lat, lon);
-    }
-
-    private static float CellAreaKm2(int ci, int gs)
-    {
-        var (lat, _) = CellToLatLon(ci, gs);
-        double latRad = lat * Math.PI / 180.0;
-        double dLatRad = Math.PI / gs;
-        double dLonRad = 2 * Math.PI / gs;
-        return (float)(EarthRadiusKm * EarthRadiusKm * dLatRad * dLonRad * Math.Abs(Math.Cos(latRad)));
-    }
-
-    private static (float lat, float lon) ComputeCentroid(List<int> cells, int gs)
-    {
-        if (cells.Count == 0) return (0f, 0f);
-        double sumLat = 0, sumLon = 0;
-        foreach (var ci in cells)
-        {
-            var (lat, lon) = CellToLatLon(ci, gs);
-            sumLat += lat;
-            sumLon += lon;
-        }
-        return ((float)(sumLat / cells.Count), (float)(sumLon / cells.Count));
-    }
-
-    private static float ComputeAreaKm2(List<int> cells, int gs)
-        => cells.Sum(ci => CellAreaKm2(ci, gs));
-
-    private static double GreatCircleDeg(double lat1, double lon1, double lat2, double lon2)
+    /// <summary>Mean direction of a set of points, correct across the antimeridian.</summary>
+    private static (float lat, float lon) MeanPosition(IEnumerable<(double lat, double lon)> points)
     {
         const double Deg2Rad = Math.PI / 180.0;
-        double dLat = (lat2 - lat1) * Deg2Rad;
-        double dLon = (lon2 - lon1) * Deg2Rad;
-        double a = Math.Sin(dLat / 2) * Math.Sin(dLat / 2)
-                 + Math.Cos(lat1 * Deg2Rad) * Math.Cos(lat2 * Deg2Rad)
-                   * Math.Sin(dLon / 2) * Math.Sin(dLon / 2);
-        return 2 * Math.Atan2(Math.Sqrt(a), Math.Sqrt(1 - a)) * (180.0 / Math.PI);
+        double x = 0, y = 0, z = 0;
+        foreach (var (lat, lon) in points)
+        {
+            x += Math.Cos(lat * Deg2Rad) * Math.Cos(lon * Deg2Rad);
+            y += Math.Cos(lat * Deg2Rad) * Math.Sin(lon * Deg2Rad);
+            z += Math.Sin(lat * Deg2Rad);
+        }
+        return ((float)(Math.Atan2(z, Math.Sqrt(x * x + y * y)) / Deg2Rad), (float)(Math.Atan2(y, x) / Deg2Rad));
     }
 
-    private static string MakeId(FeatureType type, int index)
-        => $"{type.ToString().ToLowerInvariant()}_{index:D4}";
+    internal static string IdPrefix(FeatureType type) => type.ToString().ToLowerInvariant();
+
+    internal static string MakeId(FeatureType type, int index) => $"{IdPrefix(type)}_{index:D4}";
 }

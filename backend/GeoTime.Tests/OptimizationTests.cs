@@ -163,11 +163,11 @@ public class OptimizationTests
     }
 
     [Fact]
-    public void VegetationEngine_Parallel_DirtyMaskFastPath_SkipsEmptyCells()
+    public void VegetationEngine_Parallel_ColonisesBareLand_WhenHeightIsUnchanged()
     {
         var gs = 8;
         var s = new SimulationState(gs);
-        // All dirty = false, all biomass = 0 → all cells skip processing
+        // DirtyMask only marks height changes, so habitable bare land must grow without it.
         Array.Fill(s.DirtyMask, false);
         for (var i = 0; i < s.CellCount; i++)
         {
@@ -175,7 +175,7 @@ public class OptimizationTests
             s.TemperatureMap[i] = 20f;
             s.PrecipitationMap[i] = 800f;
             s.SoilDepthMap[i] = 1f;
-            s.BiomassMap[i] = 0f;  // Empty: fast path skips
+            s.BiomassMap[i] = 0f;
         }
 
         var bus = new GeoTime.Core.Kernel.EventBus();
@@ -184,16 +184,15 @@ public class OptimizationTests
         engine.Initialize(s);
         engine.Tick(0, 1);
 
-        // Cells should remain at 0 because they were skipped
-        Assert.All(s.BiomassMap, b => Assert.Equal(0f, b));
+        Assert.All(s.BiomassMap, b => Assert.True(b > 0f));
     }
 
     [Fact]
-    public void VegetationEngine_Parallel_DirtyMask_ProcessesDirtyCells()
+    public void VegetationEngine_Parallel_DirtyMask_DoesNotChangeGrowth()
     {
         var gs = 8;
         var s = new SimulationState(gs);
-        // Mix: half dirty (will grow), half clean with zero biomass (skip)
+        // Identical cells, half of them dirty
         for (var i = 0; i < s.CellCount; i++)
         {
             s.HeightMap[i] = 200f;
@@ -210,14 +209,8 @@ public class OptimizationTests
         engine.Initialize(s);
         engine.Tick(0, 10);  // Big delta to ensure growth
 
-        // Dirty (even) cells should have grown biomass; clean (odd) cells stay 0
-        for (var i = 0; i < s.CellCount; i++)
-        {
-            if (i % 2 == 0)
-                Assert.True(s.BiomassMap[i] > 0f, $"Dirty cell {i} should have grown biomass");
-            else
-                Assert.Equal(0f, s.BiomassMap[i]); // Clean+empty cells were skipped
-        }
+        Assert.True(s.BiomassMap[0] > 0f);
+        Assert.Equal(s.BiomassMap.Where((_, i) => i % 2 == 0).Max(), s.BiomassMap.Where((_, i) => i % 2 == 1).Max());
     }
 
     // ── WeatherEngine Parallel correctness ───────────────────────────────────
@@ -356,10 +349,10 @@ public class OptimizationTests
         Assert.Equal(precip, precipOut);
     }
 
-    // ── BiomatterEngine dirty mask fast path ──────────────────────────────────
+    // ── BiomatterEngine and the dirty mask ──────────────────────────────────
 
     [Fact]
-    public void BiomatterEngine_DirtyMask_SkipsEmptyCleanCells()
+    public void BiomatterEngine_LifeSpreads_WhenHeightIsUnchanged()
     {
         var gs = 8;
         var s = new SimulationState(gs);
@@ -380,10 +373,9 @@ public class OptimizationTests
         var log = new GeoTime.Core.Kernel.EventLog(100);
         var engine = new BiomatterEngine(bus, log, 42, gs);
         engine.Initialize(s, atmo, strat);
-        // Tick — all cells clean & empty → should skip
         engine.Tick(0, 10);
 
-        // BiomatterMap should remain 0 for skipped cells
-        Assert.All(s.BiomatterMap, b => Assert.Equal(0f, b));
+        // Warm sea is habitable whether or not its floor moved this tick.
+        Assert.All(s.BiomatterMap, b => Assert.True(b > 0f));
     }
 }

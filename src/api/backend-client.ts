@@ -4,6 +4,11 @@
 // commands to the backend.
 // Supports REST, binary (MessagePack) endpoints, and WebSocket streaming.
 
+import { decodeNumberArray } from './msgpack';
+import { createHubSocket, type SimulationEventHandler } from './simulation-socket';
+
+export type { SimulationEventHandler } from './simulation-socket';
+
 const API_BASE = import.meta.env.VITE_API_BASE ?? 'http://localhost:5000';
 
 export interface GenerateResult {
@@ -134,9 +139,14 @@ export interface FeatureLabel {
   formerNames: string[];
 }
 
-async function post<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+async function send<T>(
+  method: 'POST' | 'PUT',
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
-    method: 'POST',
+    method,
     headers: { 'Content-Type': 'application/json' },
     body: body ? JSON.stringify(body) : undefined,
     signal,
@@ -145,19 +155,47 @@ async function post<T>(path: string, body?: unknown, signal?: AbortSignal): Prom
   return res.json();
 }
 
-async function get<T>(path: string): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`);
+function post<T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  return send('POST', path, body, signal);
+}
+
+async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, { signal });
   if (!res.ok) throw new Error(`API error ${res.status}: ${await res.text()}`);
   return res.json();
 }
 
-async function getBinary(path: string): Promise<ArrayBuffer> {
+async function getBinary(path: string, signal?: AbortSignal): Promise<ArrayBuffer> {
   const res = await fetch(`${API_BASE}${path}`, {
     headers: { Accept: 'application/x-msgpack' },
+    signal,
   });
   if (!res.ok) throw new Error(`API error ${res.status}: ${await res.text()}`);
   return res.arrayBuffer();
 }
+
+/**
+ * Fetch a per-cell map from its MessagePack endpoint, falling back to the JSON
+ * endpoint if the binary one is missing or returns something unexpected.
+ */
+async function getMap<T extends Float32Array | Uint16Array>(
+  name: string,
+  create: (length: number) => T,
+  signal?: AbortSignal,
+): Promise<T> {
+  try {
+    return decodeNumberArray(await getBinary(`/api/state/${name}/binary`, signal), create);
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    const values = await get<number[]>(`/api/state/${name}`, signal);
+    const out = create(values.length);
+    out.set(values);
+    return out;
+  }
+}
+
+const float32 = (length: number) => new Float32Array(length);
+const uint16 = (length: number) => new Uint16Array(length);
 
 /** Fire-and-forget client timing/event report for the backend session log. */
 export function reportClientPerf(event: string, data: Record<string, unknown>): void {
@@ -228,40 +266,42 @@ export async function getComputeInfo(): Promise<ComputeInfoResult> {
   return get('/api/simulation/compute-info');
 }
 
-export async function getHeightMap(): Promise<number[]> {
-  return get('/api/state/heightmap');
+export function getHeightMap(signal?: AbortSignal): Promise<Float32Array> {
+  return getMap('heightmap', float32, signal);
 }
 
-export async function getPlateMap(): Promise<number[]> {
-  return get('/api/state/platemap');
+export function getPlateMap(signal?: AbortSignal): Promise<Uint16Array> {
+  return getMap('platemap', uint16, signal);
 }
 
-export async function getSutureMap(): Promise<number[]> {
-  return get('/api/state/suturemap');
+export function getTemperatureMap(signal?: AbortSignal): Promise<Float32Array> {
+  return getMap('temperaturemap', float32, signal);
 }
 
-export async function getTemperatureMap(): Promise<number[]> {
-  return get('/api/state/temperaturemap');
+export function getPrecipitationMap(signal?: AbortSignal): Promise<Float32Array> {
+  return getMap('precipitationmap', float32, signal);
 }
 
-export async function getPrecipitationMap(): Promise<number[]> {
-  return get('/api/state/precipitationmap');
+export function getBiomassMap(signal?: AbortSignal): Promise<Float32Array> {
+  return getMap('biomassmap', float32, signal);
 }
 
-export async function getBiomassMap(): Promise<number[]> {
-  return get('/api/state/biomassmap');
+export function getBiomatterMap(signal?: AbortSignal): Promise<Float32Array> {
+  return getMap('biomattermap', float32, signal);
 }
 
-export async function getBiomatterMap(): Promise<number[]> {
-  return get('/api/state/biomattermap');
+export function getOrganicCarbonMap(signal?: AbortSignal): Promise<Float32Array> {
+  return getMap('organiccarbonmap', float32, signal);
 }
 
-export async function getOrganicCarbonMap(): Promise<number[]> {
-  return get('/api/state/organiccarbonmap');
+// The backend has no binary endpoint for the suture, soil and event-layer maps.
+
+export async function getSutureMap(signal?: AbortSignal): Promise<Uint8Array> {
+  return Uint8Array.from(await get<number[]>('/api/state/suturemap', signal));
 }
 
-export async function getSoilMap(): Promise<number[]> {
-  return get('/api/state/soilmap');
+export async function getSoilMap(signal?: AbortSignal): Promise<Uint8Array> {
+  return Uint8Array.from(await get<number[]>('/api/state/soilmap', signal));
 }
 
 /** Fetch compact label descriptors for all active geographic features. */
@@ -296,36 +336,6 @@ export async function getCrossSection(
   return post('/api/crosssection', { points });
 }
 
-// ── Binary (MessagePack) Endpoints ──────────────────────────────────────────
-
-export async function getHeightMapBinary(): Promise<ArrayBuffer> {
-  return getBinary('/api/state/heightmap/binary');
-}
-
-export async function getPlateMapBinary(): Promise<ArrayBuffer> {
-  return getBinary('/api/state/platemap/binary');
-}
-
-export async function getTemperatureMapBinary(): Promise<ArrayBuffer> {
-  return getBinary('/api/state/temperaturemap/binary');
-}
-
-export async function getPrecipitationMapBinary(): Promise<ArrayBuffer> {
-  return getBinary('/api/state/precipitationmap/binary');
-}
-
-export async function getBiomassMapBinary(): Promise<ArrayBuffer> {
-  return getBinary('/api/state/biomassmap/binary');
-}
-
-export async function getBiomatterMapBinary(): Promise<ArrayBuffer> {
-  return getBinary('/api/state/biomattermap/binary');
-}
-
-export async function getOrganicCarbonMapBinary(): Promise<ArrayBuffer> {
-  return getBinary('/api/state/organiccarbonmap/binary');
-}
-
 // ── State Bundle (height + temperature + precipitation in one round-trip) ────
 
 /** Decoded state bundle returned by the /api/state/bundle/binary endpoint. */
@@ -344,9 +354,12 @@ export interface StateBundle {
  *
  * @param cellCount - Total number of grid cells (gridSize × gridSize).
  */
-export async function getStateBundle(cellCount: number): Promise<StateBundle> {
-  const buf = await getBinary('/api/state/bundle/binary');
+export async function getStateBundle(cellCount: number, signal?: AbortSignal): Promise<StateBundle> {
+  const buf = await getBinary('/api/state/bundle/binary', signal);
   const floatBytes = cellCount * Float32Array.BYTES_PER_ELEMENT;
+  if (buf.byteLength !== floatBytes * 3) {
+    throw new Error(`State bundle is ${buf.byteLength} bytes, expected ${floatBytes * 3}`);
+  }
   return {
     heightMap:       new Float32Array(buf, 0,            cellCount),
     temperatureMap:  new Float32Array(buf, floatBytes,   cellCount),
@@ -369,9 +382,9 @@ export interface WeatherPatternResult {
   cyclonePositions: Array<{ lat: number; lon: number; intensity: number; type: number }>;
 }
 
-export async function getWeatherPattern(month: number): Promise<WeatherPatternResult> {
+export async function getWeatherPattern(month: number, signal?: AbortSignal): Promise<WeatherPatternResult> {
   // Backend expects 1-based month (1 = January … 12 = December)
-  return get(`/api/weather/monthly?month=${month + 1}`);
+  return get(`/api/weather/monthly?month=${month + 1}`, signal);
 }
 
 // ── Snapshot Management ─────────────────────────────────────────────────────
@@ -399,178 +412,9 @@ export async function getSnapshotDelta(
 
 // ── WebSocket (SignalR) Client ───────────────────────────────────────────────
 
-export type SimulationEventHandler = {
-  onTick?: (event: SimulationTickEvent) => void;
-  onAdvanceComplete?: (event: { timeMa: number }) => void;
-  onPlanetGenerated?: (event: GenerateResult) => void;
-  onHeightMapData?: (data: number[]) => void;
-  onTemperatureMapData?: (data: number[]) => void;
-  onPrecipitationMapData?: (data: number[]) => void;
-  onBiomassMapData?: (data: number[]) => void;
-  onPlateMapData?: (data: number[]) => void;
-  /** Rec 8: raw float32 state bundle pushed after each advance step. */
-  onStateBundleData?: (data: ArrayBuffer) => void;
-  onConnected?: (event: {
-    timeMa: number;
-    seed: number;
-    plateTectonicsOnsetMa?: number;
-    plateTectonicsActive?: boolean;
-    computeMode?: string;
-    computeDevice?: string;
-    computeMemoryMb?: number;
-  }) => void;
-  onDisconnected?: () => void;
-  /** Called when the backend reports a simulation engine phase (tectonic, surface, biomatter, complete). */
-  onProgress?: (event: { phase: string; step?: number; totalSteps?: number; timeMa?: number }) => void;
-  /** Phase L6: called when one or more feature labels changed after a tick. */
-  onFeaturesUpdated?: (event: { tick: number; labels: FeatureLabel[] }) => void;
-  /** S8: Incremental height-only state data pushed mid-tick for visual feedback. */
-  onIncrementalStateData?: (event: { phase: string; heightMap: ArrayBuffer }) => void;
-};
-
-/**
- * Creates a WebSocket connection to the simulation hub for real-time streaming.
- * Uses the SignalR text protocol over WebSocket for broad compatibility.
- */
+/** Creates a self-reconnecting connection to the simulation hub. */
 export function createSimulationSocket(handlers: SimulationEventHandler) {
-  const WS_BASE = API_BASE.replace(/^http/, 'ws');
-  const url = `${WS_BASE}/hubs/simulation`;
-  let ws: WebSocket | null = null;
-  let connected = false;
-
-  function connect() {
-    ws = new WebSocket(url);
-
-    ws.onopen = () => {
-      // Send SignalR handshake (JSON protocol)
-      ws?.send(JSON.stringify({ protocol: 'json', version: 1 }) + '\x1e');
-    };
-
-    ws.onmessage = (event) => {
-      const messages = (event.data as string).split('\x1e').filter(Boolean);
-      for (const raw of messages) {
-        try {
-          const msg = JSON.parse(raw);
-          if (msg.type === undefined && !connected) {
-            // Handshake response
-            connected = true;
-            return;
-          }
-          if (msg.type === 1 && msg.target) {
-            // Invocation message
-            const args = msg.arguments ?? [];
-            switch (msg.target) {
-              case 'Connected':
-                handlers.onConnected?.(args[0]);
-                break;
-              case 'SimulationTick':
-                handlers.onTick?.(args[0]);
-                break;
-              case 'SimulationAdvanceComplete':
-                handlers.onAdvanceComplete?.(args[0]);
-                break;
-              case 'SimulationProgress':
-                handlers.onProgress?.(args[0]);
-                break;
-              case 'PlanetGenerated':
-                handlers.onPlanetGenerated?.(args[0]);
-                break;
-              case 'HeightMapData':
-                handlers.onHeightMapData?.(args[0]);
-                break;
-              case 'TemperatureMapData':
-                handlers.onTemperatureMapData?.(args[0]);
-                break;
-              case 'PrecipitationMapData':
-                handlers.onPrecipitationMapData?.(args[0]);
-                break;
-              case 'BiomassMapData':
-                handlers.onBiomassMapData?.(args[0]);
-                break;
-              case 'PlateMapData':
-                handlers.onPlateMapData?.(args[0]);
-                break;
-              case 'StateBundleData':
-                // Rec 8: binary state bundle pushed after each advance step.
-                // args[0] is a Uint8Array from SignalR; wrap in ArrayBuffer.
-                if (args[0] instanceof Uint8Array) {
-                  const u8 = args[0];
-                  handlers.onStateBundleData?.(u8.buffer.slice(
-                    u8.byteOffset, u8.byteOffset + u8.byteLength) as ArrayBuffer);
-                } else if (args[0] instanceof ArrayBuffer) {
-                  handlers.onStateBundleData?.(args[0]);
-                }
-                break;
-              case 'FeaturesUpdated':
-                // Phase L6: changed feature labels pushed after each tick.
-                handlers.onFeaturesUpdated?.(args[0]);
-                break;
-              case 'IncrementalStateData':
-                // S8: Incremental height-only state data pushed mid-tick.
-                // args[0] is { phase: string, heightMap: base64/Uint8Array }
-                if (args[0] && args[0].heightMap) {
-                  let heightBuf: ArrayBuffer;
-                  if (args[0].heightMap instanceof Uint8Array) {
-                    const u8 = args[0].heightMap;
-                    heightBuf = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
-                  } else if (args[0].heightMap instanceof ArrayBuffer) {
-                    heightBuf = args[0].heightMap;
-                  } else {
-                    // SignalR JSON protocol sends byte[] as base64 string
-                    const b64 = args[0].heightMap as string;
-                    const raw = atob(b64);
-                    const bytes = new Uint8Array(raw.length);
-                    for (let j = 0; j < raw.length; j++) bytes[j] = raw.charCodeAt(j);
-                    heightBuf = bytes.buffer as ArrayBuffer;
-                  }
-                  handlers.onIncrementalStateData?.({
-                    phase: args[0].phase ?? '',
-                    heightMap: heightBuf,
-                  });
-                }
-                break;
-            }
-          }
-        } catch {
-          // Ignore malformed messages
-        }
-      }
-    };
-
-    ws.onclose = () => {
-      connected = false;
-      handlers.onDisconnected?.();
-    };
-  }
-
-  function invoke(method: string, ...args: unknown[]) {
-    if (!ws || !connected) return;
-    ws.send(
-      JSON.stringify({ type: 1, target: method, arguments: args }) + '\x1e',
-    );
-  }
-
-  return {
-    connect,
-    disconnect: () => {
-      ws?.close();
-      ws = null;
-      connected = false;
-    },
-    get isConnected() {
-      return connected;
-    },
-    generatePlanet: (seed: number) => invoke('GeneratePlanet', seed),
-    advanceSimulation: (deltaMa: number, steps = 1) =>
-      invoke('AdvanceSimulation', deltaMa, steps),
-    requestHeightMap: () => invoke('RequestHeightMap'),
-    requestTemperatureMap: () => invoke('RequestTemperatureMap'),
-    requestPrecipitationMap: () => invoke('RequestPrecipitationMap'),
-    requestBiomassMap: () => invoke('RequestBiomassMap'),
-    requestPlateMap: () => invoke('RequestPlateMap'),
-    /** Rec 8: ask the hub to push a binary state bundle (height+temp+precip). */
-    requestStateBundleBinary: () => invoke('RequestStateBundleBinary'),
-  };
+  return createHubSocket(`${API_BASE.replace(/^http/, 'ws')}/hubs/simulation`, handlers);
 }
 
 // ── LLM Provider API (Phase D3) ─────────────────────────────────────────────
@@ -616,7 +460,7 @@ export async function setLlmActive(
   provider: string,
   settings?: LlmProviderSettings,
 ): Promise<{ provider: string }> {
-  return post('/api/llm/active', { provider, settings: settings ?? null });
+  return send('PUT', '/api/llm/active', { provider, settings: settings ?? null });
 }
 
 /** Trigger the setup flow for a local provider (Ollama or LlamaSharp). */
@@ -640,6 +484,18 @@ export function openLlmSetupProgress(
       onProgress(data);
       if (data.isComplete || data.isError) es.close();
     } catch {/* ignore malformed events */}
+  };
+  es.onerror = () => {
+    // The browser retries dropped streams itself; CLOSED means it gave up.
+    if (es.readyState !== EventSource.CLOSED) return;
+    onProgress({
+      step: 'Error',
+      percentTotal: 0,
+      detail: '',
+      isComplete: false,
+      isError: true,
+      errorMessage: 'Lost the connection to the setup progress stream.',
+    });
   };
   return es;
 }

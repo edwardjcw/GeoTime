@@ -56,6 +56,7 @@ public:
 
     /**
      * Request a single tile at the specified LOD and rebuild that section.
+     * Works with or without a prior LoadHeightmap().
      * @param TileX  Tile column.
      * @param TileY  Tile row.
      * @param Lod    0 = full, 1 = half, 2 = quarter resolution.
@@ -77,14 +78,18 @@ private:
     UPROPERTY()
     UProceduralMeshComponent* ProcMesh = nullptr;
 
-    TArray<float> HeightmapData; // flat array, GridSize×GridSize
+    TArray<float> HeightmapData; // metres relative to sea level, GridSize×GridSize
     bool bHeightmapLoaded = false;
 
     // Tile size in cells.
     static constexpr int32 TileSize = 64;
 
+    // The backend sends heights in metres; 1 Unreal unit is 1 cm.
+    static constexpr float CmPerMetre = 100.f;
+
     void OnHeightmapReceived(const TArray<float>& Heights);
-    void OnTerrainTileReceived(const TArray<float>& TileHeights);
+    void OnTerrainTileReceived(int32 TileX, int32 TileY, int32 Lod,
+                               const TArray<float>& TileHeights);
 
     /**
      * Build or rebuild the entire mesh from HeightmapData.
@@ -104,8 +109,8 @@ private:
                           int32 Width, int32 Height,
                           int32 Step = 1);
 
-    /** Convert a normalized height value [-1, 1] to Unreal units (cm). */
-    float HeightToWorldCm(float NormalizedHeight) const;
+    /** Convert a height in metres to Unreal units (cm), limited to the range in TerrainMeta. */
+    float HeightToWorldCm(float HeightMetres) const;
 
     /** Convert grid (col, row) to world XY position. */
     FVector2D GridToWorldXY(int32 Col, int32 Row) const;

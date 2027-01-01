@@ -62,20 +62,22 @@ public static class AdaptiveResolutionService
     public static float[] Upsample(float[] coarse, int coarseSize, int fullSize)
     {
         var full = new float[fullSize * fullSize];
-        var scale = (float)(coarseSize - 1) / (fullSize - 1);
+        var ratio = (float)coarseSize / fullSize;
 
         Parallel.For(0, fullSize, fr =>
         {
             for (var fc = 0; fc < fullSize; fc++)
             {
-                var cx = fc * scale;
-                var cy = fr * scale;
-                var cx0 = (int)cx;
+                // Align cell centres; longitude wraps, latitude clamps at the poles.
+                var cx = (fc + 0.5f) * ratio - 0.5f;
+                var cy = Math.Clamp((fr + 0.5f) * ratio - 0.5f, 0, coarseSize - 1);
+                var cx0 = (int)MathF.Floor(cx);
                 var cy0 = (int)cy;
-                var cx1 = Math.Min(cx0 + 1, coarseSize - 1);
+                var cx1 = (cx0 + 1) % coarseSize;
                 var cy1 = Math.Min(cy0 + 1, coarseSize - 1);
                 var tx = cx - cx0;
                 var ty = cy - cy0;
+                cx0 = (cx0 + coarseSize) % coarseSize;
 
                 var v00 = coarse[cy0 * coarseSize + cx0];
                 var v10 = coarse[cy0 * coarseSize + cx1];
@@ -100,5 +102,25 @@ public static class AdaptiveResolutionService
     {
         var upsampled = Upsample(coarse, coarseSize, fullSize);
         Array.Copy(upsampled, target, target.Length);
+    }
+
+    /// <summary>Upsample class codes (soil order, cloud type) by nearest cell; codes cannot be blended.</summary>
+    public static void UpsampleNearestInto(byte[] coarse, int coarseSize, byte[] target, int fullSize)
+    {
+        var ratio = fullSize / coarseSize;
+        Parallel.For(0, fullSize, r =>
+        {
+            for (var c = 0; c < fullSize; c++)
+                target[r * fullSize + c] = coarse[r / ratio * coarseSize + c / ratio];
+        });
+    }
+
+    /// <summary>Downsample class codes by taking the cell nearest each block's centre.</summary>
+    public static void DownsampleNearestInto(byte[] full, int fullSize, byte[] target, int coarseSize)
+    {
+        var ratio = fullSize / coarseSize;
+        for (var r = 0; r < coarseSize; r++)
+            for (var c = 0; c < coarseSize; c++)
+                target[r * coarseSize + c] = full[(r * ratio + ratio / 2) * fullSize + c * ratio + ratio / 2];
     }
 }

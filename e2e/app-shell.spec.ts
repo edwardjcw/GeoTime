@@ -2,10 +2,11 @@
 // Playwright browser tests for the GeoTime application shell, verifying that
 // the app boots, renders a globe, and the UI controls function correctly.
 
-import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
+import type { APIRequestContext, Page } from '@playwright/test';
+import { apiBase } from './helpers/env';
+import { test, expect } from './helpers/fixtures';
 
 const globeCanvas = (page: Page) => page.locator('canvas').first();
-const apiBase = 'http://127.0.0.1:5000';
 
 async function waitForBackend(request: APIRequestContext) {
   await expect
@@ -546,14 +547,20 @@ test.describe('Phase 6: Vegetation & Polish', () => {
   });
 
   test('should load planet from seed in URL', async ({ page }) => {
-    // Navigate with a specific seed
+    test.setTimeout(120_000);
+    // The seed only applies when the backend has no planet yet, so pretend it has none.
+    await page.route('**/api/planet/status', (route) => route.fulfill({
+      json: { exists: false, seed: 0, timeMa: -4500 },
+    }));
+    // From / to /#seed=42 would only change the fragment, without loading the page.
+    await page.goto('about:blank');
+    const generated = page.waitForRequest((r) => r.url().endsWith('/api/planet/generate'));
     await page.goto('/#seed=42');
-    await page.waitForSelector('canvas', { timeout: 10_000 });
-    await page.waitForTimeout(1000);
 
-    // The persisted backend planet may already exist; verify the hash route loads without breaking the shell.
-    expect(page.url()).toContain('seed=42');
-    await expect(page.locator('text=Seed:')).toBeVisible();
+    expect((await generated).postDataJSON()).toMatchObject({ seed: 42 });
+    const seedRow = page.locator('text=Seed:').locator('..');
+    await expect(seedRow).toContainText('42', { timeout: 90_000 });
+    expect(page.url()).toMatch(/#seed=42$/);
     await expect(globeCanvas(page)).toBeVisible();
   });
 
@@ -1544,32 +1551,35 @@ test.describe('Phase D3 — LLM Provider Settings', () => {
   });
 
   test('selecting Template radio updates active provider via API', async ({ page }) => {
-    // Mock PUT /api/llm/active to capture the request
-    let capturedBody: unknown = null;
-    await page.route('**/api/llm/active', async (route) => {
-      if (route.request().method() === 'PUT') {
-        capturedBody = JSON.parse(route.request().postData() ?? '{}');
-        await route.fulfill({ status: 200, body: JSON.stringify({ provider: 'Template' }) });
-      } else {
-        await route.continue();
-      }
+    // Everything is mocked: the provider list so that Template is not active yet,
+    // the write so that no settings file is touched.
+    const provider = (name: string, isActive: boolean) => ({
+      name, displayName: name, isAvailable: true, needsSetup: false,
+      activeModel: null, statusMessage: 'Always available', isActive,
     });
+    let active = 'Ollama';
+    const writes: Array<{ method: string; body: { provider: string } }> = [];
+    await page.route('**/api/llm/providers', (route) => route.fulfill({
+      json: ['Ollama', 'Template'].map((name) => provider(name, name === active)),
+    }));
+    await page.route('**/api/llm/active', async (route) => {
+      const body = route.request().postDataJSON() as { provider: string };
+      writes.push({ method: route.request().method(), body });
+      active = body.provider;
+      await route.fulfill({ json: { provider: body.provider } });
+    });
+    await page.reload();
 
-    const llmBtn = page.locator('button', { hasText: /⚙ LLM/ });
-    await llmBtn.click();
-
-    // Wait for provider list to load
-    const panel = page.locator('#llm-settings-panel');
-    await expect(panel).toContainText('Template', { timeout: 5000 });
-
+    await page.locator('button', { hasText: /⚙ LLM/ }).click();
     const templateRadio = page.locator('#llm-settings-panel input[value="Template"]');
+    await expect(templateRadio).not.toBeChecked();
     await templateRadio.click();
 
-    // If Template wasn't already active, the PUT request should have been made
-    if (capturedBody !== null) {
-      expect((capturedBody as { provider: string }).provider).toBe('Template');
-    }
-    // Panel should remain visible regardless
+    await expect.poll(() => writes.length).toBe(1);
+    expect(writes[0].method).toBe('PUT');
+    expect(writes[0].body.provider).toBe('Template');
+    // The panel is refreshed from the backend and stays open.
+    await expect(templateRadio).toBeChecked();
     await expect(page.locator('#llm-settings-panel')).toBeVisible();
   });
 });
@@ -1620,6 +1630,37 @@ test.describe('UI Fixes — Rate slider, Time readout, Event layers, Advanced Vi
     await eventLayersBtn.click(); // off
     const select = page.locator('select');
     await expect(select).not.toBeVisible();
+  });
+
+  test('bottom panels do not cover the end of the sidebar', async ({ page }) => {
+    const eventLayersBtn = page.locator('button', { hasText: 'event layers' });
+    await eventLayersBtn.click();
+    await expect(page.locator('select')).toBeVisible();
+
+    // Draw a cross-section, then check that the button still takes real clicks.
+    await page.locator('button', { hasText: 'Draw Cross-Section' }).click();
+    const box = (await globeCanvas(page).boundingBox())!;
+    const centre = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+    await page.mouse.click(centre.x - 60, centre.y - 40);
+    await page.mouse.click(centre.x + 60, centre.y - 60);
+    await expect(page.locator('button', { hasText: 'Export PNG' })).toBeVisible();
+    await eventLayersBtn.click();
+    await expect(page.locator('select')).not.toBeVisible();
+    await page.screenshot({ path: test.info().outputPath('cross-section-open.png') });
+  });
+
+  test('simulation keeps running after the weather layer is closed', async ({ page }) => {
+    const advanced = () => page.waitForResponse((r) => r.url().endsWith('/api/simulation/advance'));
+    await advanced();
+    // Open it while a tick is in flight, close it once that tick is done.
+    await page.waitForRequest((r) => r.url().endsWith('/api/simulation/advance'));
+    const weatherBtn = page.locator('button[data-layer="weather"]');
+    await weatherBtn.click();
+    await expect(page.locator('button', { hasText: 'Resume' })).toBeVisible();
+    await page.waitForTimeout(3000);
+    await weatherBtn.click();
+    await expect(page.locator('button', { hasText: 'Pause' })).toBeVisible();
+    await advanced();
   });
 
   test('Advanced View section exists in log panel', async ({ page }) => {

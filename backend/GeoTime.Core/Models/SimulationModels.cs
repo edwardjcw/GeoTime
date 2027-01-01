@@ -192,6 +192,9 @@ public sealed class BoundaryCell
     public BoundaryType Type { get; set; }
     public int Plate1 { get; set; }
     public int Plate2 { get; set; }
+    /// <summary>Adjacent cell on <see cref="Plate2"/>, or −1 when unknown.</summary>
+    public int NeighborIndex { get; set; } = -1;
+    /// <summary>Relative plate speed at this cell in degrees of arc per Ma (1°/Ma ≈ 11.1 cm/yr).</summary>
     public double RelativeSpeed { get; set; }
 }
 
@@ -300,4 +303,6 @@ public sealed class GeoLogEntry
     public string Type { get; set; } = "";
     public string Description { get; set; } = "";
     public LatLon? Location { get; set; }
+    /// <summary>Event magnitude in [0, 1] where the source engine provides one.</summary>
+    public double? Intensity { get; set; }
 }

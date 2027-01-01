@@ -84,6 +84,13 @@ public static class DescriptionPromptComposer
                 subductingPlate = ctx.SubductingPlate?.Id.ToString(),
                 convergenceCmPer= ctx.ConvergenceRateCmPerYear,
             },
+            lithology = new
+            {
+                rockType        = ctx.Cell.RockType.ToString(),
+                rockAgeMyr      = ctx.RockAgeMyr,
+                crustKm         = ctx.Cell.CrustThickness,
+                elevationM      = ctx.Cell.Height,
+            },
             hydrology = new
             {
                 riverName       = ctx.RiverName,
@@ -123,6 +130,7 @@ public static class DescriptionPromptComposer
             {
                 eventType     = l.EventType.ToString(),
                 eventId       = l.EventId,
+                depositedMa   = l.AgeDeposited,
                 thicknessM    = l.Thickness,
                 isotopeAnom   = l.IsotopeAnomaly,
                 sootPpm       = l.SootConcentrationPpm,

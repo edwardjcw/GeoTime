@@ -21,13 +21,19 @@ public sealed class GeologicalContext
     /// <summary>Current simulation tick when the context was assembled.</summary>
     public long CurrentTick { get; init; }
 
-    /// <summary>Human-readable sim age, e.g. "~2.4 billion years".</summary>
+    /// <summary>Human-readable age of the planet, e.g. "~2.4 billion years".</summary>
     public string SimAgeDescription { get; init; } = "";
 
     // === Cell-level data ===
 
     /// <summary>Raw CellInspection data from the simulation orchestrator.</summary>
     public CellInspection Cell { get; init; } = new();
+
+    /// <summary>
+    /// Age of the surface rock in million years (never negative). <see cref="CellInspection.RockAge"/>
+    /// holds the deposition time instead.
+    /// </summary>
+    public float RockAgeMyr { get; init; }
 
     /// <summary>Full stratigraphic column for this cell (oldest layer first).</summary>
     public StratigraphicColumn Column { get; init; } = new();

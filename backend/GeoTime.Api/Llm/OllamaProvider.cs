@@ -20,15 +20,8 @@ public sealed class OllamaProvider : ILlmProvider
 
     public string Name => "Ollama";
 
-    public bool IsAvailable
-    {
-        get
-        {
-            // Optimistic fast check — assume available if a base URL is configured.
-            var cfg = GetConfig();
-            return !string.IsNullOrWhiteSpace(cfg.BaseUrl ?? DefaultBase);
-        }
-    }
+    /// <summary>Optimistic: a base URL always exists (configured or default); GetStatusAsync probes it.</summary>
+    public bool IsAvailable => true;
 
     public OllamaProvider(LlmSettingsService settings, HttpClient http)
     {
@@ -41,7 +34,10 @@ public sealed class OllamaProvider : ILlmProvider
         var baseUrl = GetBaseUrl();
         try
         {
-            var resp = await _http.GetAsync($"{baseUrl}/api/tags", ct);
+            // Windows takes seconds to report that nothing is listening; a running Ollama answers at once.
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromMilliseconds(800));
+            var resp = await _http.GetAsync($"{baseUrl}/api/tags", timeout.Token);
             if (!resp.IsSuccessStatusCode)
                 return new LlmProviderStatus(false, "Ollama not running", true);
 
@@ -137,17 +133,9 @@ public sealed class OllamaProvider : ILlmProvider
         }
     }
 
-    private string GetBaseUrl()
-    {
-        var cfg = GetConfig();
-        return string.IsNullOrWhiteSpace(cfg.BaseUrl) ? DefaultBase : cfg.BaseUrl;
-    }
+    private string GetBaseUrl() => GetConfig().BaseUrl.OrDefault(DefaultBase).TrimEnd('/');
 
-    private string GetModel()
-    {
-        var cfg = GetConfig();
-        return string.IsNullOrWhiteSpace(cfg.Model) ? DefaultModel : cfg.Model;
-    }
+    private string GetModel() => GetConfig().Model.OrDefault(DefaultModel);
 
     private ProviderSettings GetConfig() =>
         _settings.ProviderConfigs.TryGetValue("Ollama", out var cfg) ? cfg : new ProviderSettings();

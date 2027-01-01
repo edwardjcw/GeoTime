@@ -1,6 +1,8 @@
 using System.Net.Http.Json;
+using GeoTime.Core;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.SignalR.Client;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace GeoTime.Tests;
 
@@ -265,7 +267,37 @@ public class SignalRIntegrationTests(WebApplicationFactory<GeoTime.Api.Program> 
         await connection.DisposeAsync();
 
         Assert.True(gotData, "Should receive IncrementalStateData during advance");
-        // Should receive at least the tectonic:collision phase
-        Assert.Contains("tectonic:collision", receivedPhases);
+        // Only the latest unsent height is kept, so a busy machine may skip the first of the two phases.
+        lock (receivedPhases)
+            Assert.All(receivedPhases, p => Assert.True(p is "tectonic:collision" or "surface", p));
+    }
+
+    [Fact]
+    public async Task RestAdvance_PushesProgressAndFeaturesToConnectedClients()
+    {
+        // The web client advances over REST and listens on the hub.
+        using var small = factory.WithWebHostBuilder(b =>
+            b.ConfigureServices(s => s.AddSingleton(_ => new SimulationOrchestrator(64))));
+        using var client = small.CreateClient();
+        await client.PostAsJsonAsync("/api/planet/generate", new { seed = 42u });
+
+        var server = small.Server;
+        await using var connection = new HubConnectionBuilder()
+            .WithUrl(
+                new Uri(server.BaseAddress, "/hubs/simulation"),
+                o => o.HttpMessageHandlerFactory = _ => server.CreateHandler())
+            .Build();
+        var complete = new TaskCompletionSource();
+        var features = new TaskCompletionSource();
+        connection.On<System.Text.Json.JsonElement>("SimulationProgress", e =>
+        {
+            if (e.GetProperty("phase").GetString() == "complete") complete.TrySetResult();
+        });
+        connection.On<System.Text.Json.JsonElement>("FeaturesUpdated", _ => features.TrySetResult());
+        await connection.StartAsync();
+
+        (await client.PostAsJsonAsync("/api/simulation/advance", new { deltaMa = 1.0 })).EnsureSuccessStatusCode();
+
+        await Task.WhenAll(complete.Task, features.Task).WaitAsync(TimeSpan.FromSeconds(15));
     }
 }

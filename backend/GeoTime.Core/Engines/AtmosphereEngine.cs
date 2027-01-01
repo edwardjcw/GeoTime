@@ -17,6 +17,10 @@ public sealed class AtmosphereEngine(EventBus bus, EventLog log, uint seed, int 
     private double _accumulator;
     private bool _prevIceAge;
 
+    /// <summary>Global mean temperatures (C) that start and end an ice age.</summary>
+    private const double ICE_AGE_ONSET_TEMP = 8;
+    private const double ICE_AGE_END_TEMP = 9;
+
     public void Initialize(SimulationState state, AtmosphericComposition atmo)
     {
         _state = state; _atmo = atmo; _accumulator = 0; _prevIceAge = false;
@@ -27,8 +31,27 @@ public sealed class AtmosphereEngine(EventBus bus, EventLog log, uint seed, int 
         if (_state == null || _atmo == null || deltaMa <= 0) return null;
         _accumulator += deltaMa;
         AtmosphereTickResult? last = null;
-        while (_accumulator >= minTick) { _accumulator -= minTick; last = Process(timeMa - _accumulator, minTick); }
+        while (_accumulator >= minTick - SurfaceEngine.TickEpsilon) { _accumulator = Math.Max(0, _accumulator - minTick); last = Process(timeMa - _accumulator, minTick); }
         return last;
+    }
+
+    /// <summary>Cross-tick state: [accumulator, in ice age, RNG (8)].</summary>
+    public double[] CaptureTickState()
+    {
+        var s = new double[2 + Xoshiro256ss.StateDoubles];
+        s[0] = _accumulator;
+        s[1] = _prevIceAge ? 1 : 0;
+        _rng.CopyStateTo(s.AsSpan(2));
+        return s;
+    }
+
+    /// <summary>Restore <see cref="CaptureTickState"/> output; missing trailing values are left alone.</summary>
+    public void RestoreTickState(double[]? s)
+    {
+        if (s == null) return;
+        if (s.Length > 0) _accumulator = s[0];
+        if (s.Length > 1) _prevIceAge = s[1] != 0;
+        if (s.Length > 2) _rng.RestoreStateFrom(s.AsSpan(2));
     }
 
     private AtmosphereTickResult Process(double t, double dt)
@@ -50,7 +73,8 @@ public sealed class AtmosphereEngine(EventBus bus, EventLog log, uint seed, int 
             log.Record(new GeoLogEntry { TimeMa = t, Type = "SNOWBALL_EARTH", Description = $"Equatorial temp {cl.EquatorialTemperature:F1}°C" });
         }
 
-        var iceAge = cl.MeanTemperature < -5;
+        // Hysteresis stops an ice age from flickering on and off around one threshold.
+        var iceAge = cl.MeanTemperature < (_prevIceAge ? ICE_AGE_END_TEMP : ICE_AGE_ONSET_TEMP);
         if (iceAge && !_prevIceAge)
         {
             bus.Emit("ICE_AGE_ONSET", new { severity = cl.IceAlbedoFeedback });

@@ -1,23 +1,7 @@
-// P1-3: Unit tests for throttled inspect auto-refresh (mirrors src/main.ts logic).
+// P1-3: Unit tests for throttled inspect auto-refresh.
 
 import { describe, it, expect } from 'vitest';
-
-const INSPECT_REFRESH_INTERVAL_MS = 5000;
-
-function shouldAutoRefreshInspectCell(
-  panelVisible: boolean,
-  cellIndex: number,
-  nowMs: number,
-  lastRefreshMs: number,
-  pending: boolean,
-  intervalMs: number,
-): boolean {
-  if (cellIndex < 0) return false;
-  if (!panelVisible) return false;
-  if (pending) return false;
-  if (nowMs - lastRefreshMs < intervalMs) return false;
-  return true;
-}
+import { INSPECT_REFRESH_INTERVAL_MS, shouldAutoRefreshInspectCell } from '../src/sim-loop';
 
 describe('P1-3 — inspect refresh throttle', () => {
   it('skips when no cell is pinned', () => {

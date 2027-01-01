@@ -7,9 +7,22 @@ import './style.css';
 import { GRID_SIZE } from './shared/types';
 import { GlobeRenderer } from './render/globe-renderer';
 import { LabelRenderer } from './render/label-renderer';
-import { renderCrossSection, exportCrossSectionPNG } from './render/cross-section-renderer';
+import {
+  renderCrossSection,
+  exportCrossSectionPNG,
+  getRockName,
+  getSoilName,
+} from './render/cross-section-renderer';
 import { AppShell } from './ui/app-shell';
 import * as api from './api/backend-client';
+import { LatestRequest, StateReplacementQueue, withRetry } from './async-utils';
+import {
+  INSPECT_REFRESH_INTERVAL_MS,
+  SIM_MIN_POLL_MS,
+  computeAdvanceDeltaMa,
+  computeSimPollDelayMs,
+  shouldAutoRefreshInspectCell,
+} from './sim-loop';
 import {
   biomassColor,
   biomatterColor,
@@ -44,8 +57,10 @@ const labelRenderer = new LabelRenderer(shell.getLabelLayer());
 let simTimeMa = -4500;
 /** Plate-tectonics onset (Ma); lateral motion begins at/after this time. */
 let plateTectonicsOnsetMa = -3800;
-/** Whether the simulation is paused locally. */
+/** Whether the simulation is paused locally. Change it with setSimPaused(). */
 let paused = false;
+/** Seed of the planet on display; null until one has been loaded. */
+let displayedSeed: number | null = null;
 /** Simulation rate (Ma per second of real time). Default matches the slider default (0.010 Ma/s). */
 let simRate = 0.01;
 
@@ -72,89 +87,154 @@ function setSimTimeFromBackend(timeMa: number): void {
   renderer.setPlateOverlayMuted(timeMa < plateTectonicsOnsetMa);
 }
 
-async function doGeneratePlanet(seed: number): Promise<void> {
+// ── Error reporting ─────────────────────────────────────────────────────────
+// Leaving or reloading the page cancels every request in flight. Those failures
+// say nothing about the app, so they are not reported.
+
+let pageUnloading = false;
+window.addEventListener('beforeunload', () => {
+  pageUnloading = true;
+  // The navigation may still be cancelled, in which case the page lives on.
+  setTimeout(() => { pageUnloading = false; }, 5000);
+});
+window.addEventListener('pagehide', () => { pageUnloading = true; });
+window.addEventListener('pageshow', () => { pageUnloading = false; });
+
+function reportError(message: string, err: unknown): void {
+  if (pageUnloading) return;
+  if (err instanceof Error && err.name === 'AbortError') return;
+  console.error(message, err);
+}
+
+// ── Replacing and refreshing the backend state ──────────────────────────────
+
+/**
+ * New planet, reconnect and restore all swap the whole backend state. They run
+ * one at a time, after any tick in flight has finished, and the sim loop stays
+ * idle until the last one is done.
+ */
+const stateQueue = new StateReplacementQueue(
+  async () => { await inFlightTick; },
+  () => restartSimClock(),
+);
+
+const inspectRequests = new LatestRequest();
+const labelRequests = new LatestRequest();
+/** Shared by all mutually exclusive layers, since they replace each other. */
+const layerRequests = new LatestRequest();
+const eventLayerRequests = new LatestRequest();
+const crossSectionRequests = new LatestRequest();
+
+/** Fetch feature labels; `replaced` drops the old ones even if the fetch fails. */
+async function refreshLabels(replaced = false): Promise<void> {
+  const isLatest = labelRequests.begin();
   try {
-    const onsetGa = shell.getPlateTectonicsOnsetGa();
-    const result = await api.generatePlanet(seed, onsetGa);
-    simTimeMa = result.timeMa;
-    if (result.plateTectonicsOnsetMa !== undefined) {
-      applyPlateTectonicsRegime(result.plateTectonicsOnsetMa, simTimeMa);
-    } else {
-      applyPlateTectonicsRegime(-onsetGa * 1000, simTimeMa);
-    }
-    totalTickCount = 0;
-
-    // Fetch initial display data from backend
-    const [heightData, plateData, tempData, precipData] = await Promise.all([
-      api.getHeightMap(),
-      api.getPlateMap(),
-      api.getTemperatureMap(),
-      api.getPrecipitationMap(),
-    ]);
-
-    const heightMap = new Float32Array(heightData);
-    const plateMap = new Uint16Array(plateData);
-
-    lastStateBundle = {
-      heightMap,
-      temperatureMap: new Float32Array(tempData),
-      precipitationMap: new Float32Array(precipData),
-    };
-
-    renderer.updateHeightMap(heightMap, GRID_SIZE);
-    renderer.updatePlateMap(plateMap, GRID_SIZE);
-
-    // Set biome-influenced base texture for the default (non-overlay) view.
-    // This gives the globe varied colouring: deserts, forests, tundra, etc.
-    renderer.updateBiomeBaseMap(
-      new Float32Array(tempData),
-      new Float32Array(precipData),
-      heightMap,
-      GRID_SIZE,
-    );
-
-    shell.setSeed(result.seed);
-    shell.setTriangleCount(renderer.getTriangleCount());
-    setSimTimeFromBackend(simTimeMa);
-    shell.setTimelineCursor(4500 + simTimeMa);
-
-    // Update load-state button availability (snapshots exist if we ever saved)
-    api.listSnapshots().then((info) => {
-      shell.setLoadStateEnabled(info.count > 0);
-    }).catch(() => {/* ignore */});
-
-    // Fetch and display the compute backend indicator (GPU vs CPU)
-    api.getComputeInfo().then((info) => {
-      shell.setComputeMode(info.isGpu, info.deviceName, info.memoryMb ?? 0, renderer.getWebGLRendererInfo());
-    }).catch(() => {/* backend may not be ready yet – ignore */});
-
-    // Close any open cross-section panel on new planet
-    shell.hideCrossSection();
-    drawModeActive = false;
-    drawPoints = [];
-    syncDrawModeUi();
-
-    // Fetch feature labels from backend and pass to label renderer (Phase L5).
-    api.fetchFeatureLabels()
-      .then((labels) => labelRenderer.setLabels(labels))
-      .catch(() => {/* labels are non-critical */});
-
-    // Fetch available event layer types and populate dropdown (Phase D6).
-    void refreshEventLayerTypes();
-
-    // Encode seed in URL fragment for sharing
-    window.location.hash = `seed=${result.seed}`;
-
-    api.reportClientPerf('client_planet_generate', {
-      seed: result.seed,
-      plateCount: result.plateCount,
-      hotspotCount: result.hotspotCount,
-      timeMa: simTimeMa,
-      triangleCount: renderer.getTriangleCount(),
-    });
-  } catch (err) {
-    console.error('Failed to generate planet:', err);
+    const labels = await api.fetchFeatureLabels();
+    if (isLatest()) labelRenderer.setLabels(labels);
+  } catch {
+    if (replaced && isLatest()) labelRenderer.setLabels([]); // labels are non-critical
   }
+}
+
+/** Upload a height/temperature/precipitation bundle to the terrain. */
+function showStateBundle(bundle: api.StateBundle): void {
+  lastStateBundle = bundle;
+  renderer.updateHeightMap(bundle.heightMap, GRID_SIZE);
+  // Biome-influenced base texture for the default (non-overlay) view. Overlays are
+  // translucent and can be switched off at any time, so keep it current under them.
+  renderer.updateBiomeBaseMap(
+    bundle.temperatureMap,
+    bundle.precipitationMap,
+    bundle.heightMap,
+    GRID_SIZE,
+  );
+}
+
+async function showPlateMaps(isCurrent: () => boolean, signal?: AbortSignal): Promise<void> {
+  const [plateMap, sutureMap] = await Promise.all([
+    api.getPlateMap(signal),
+    api.getSutureMap(signal),
+  ]);
+  if (!isCurrent()) return;
+  renderer.updatePlateMap(plateMap, GRID_SIZE);
+  renderer.updateSutureMap(sutureMap, GRID_SIZE);
+}
+
+/** Redraw whichever data overlay is showing from current backend state. */
+async function refreshActiveOverlay(isCurrent: () => boolean, signal?: AbortSignal): Promise<void> {
+  const layer = [...activeDataLayers].pop();
+  if (layer === undefined) return;
+  const isLatest = layerRequests.observe();
+  const paint = await fetchLayerPaint(layer, signal);
+  if (isCurrent() && isLatest()) paint();
+}
+
+/**
+ * Reload everything on screen after the backend state was replaced: terrain,
+ * plates, overlays, labels, inspector, cross-section and time.
+ */
+async function refreshDisplay(
+  state: { seed: number; timeMa: number; plateTectonicsOnsetMa?: number },
+  isCurrent: () => boolean,
+): Promise<void> {
+  const bundle = await api.getStateBundle(GRID_SIZE * GRID_SIZE);
+  if (!isCurrent()) return;
+
+  showStateBundle(bundle);
+  displayedSeed = state.seed;
+  shell.setSeed(state.seed);
+  shell.setTriangleCount(renderer.getTriangleCount());
+  if (state.plateTectonicsOnsetMa !== undefined) {
+    applyPlateTectonicsRegime(state.plateTectonicsOnsetMa, state.timeMa);
+  }
+  setSimTimeFromBackend(state.timeMa);
+  shell.setTimelineCursor(4500 + state.timeMa);
+
+  // Encode seed in URL fragment for sharing
+  window.location.hash = `seed=${state.seed}`;
+
+  if (inspectPanelVisible) refreshInspectCell({ force: true });
+  void refreshLabels(true);
+  void refreshEventLayerTypes();
+  void refreshEventLayer();
+  if (shell.isCrossSectionOpen()) void refreshCrossSection();
+
+  api.listSnapshots().then((info) => {
+    shell.setLoadStateEnabled(info.count > 0);
+  }).catch(() => {/* ignore */});
+
+  // Fetch and display the compute backend indicator (GPU vs CPU)
+  api.getComputeInfo().then((info) => {
+    shell.setComputeMode(info.isGpu, info.deviceName, info.memoryMb ?? 0, renderer.getWebGLRendererInfo());
+  }).catch(() => {/* backend may not be ready yet – ignore */});
+
+  await Promise.all([showPlateMaps(isCurrent), refreshActiveOverlay(isCurrent)]);
+}
+
+function doGeneratePlanet(seed: number): Promise<void> {
+  return stateQueue.run(async (isCurrent) => {
+    try {
+      const onsetGa = shell.getPlateTectonicsOnsetGa();
+      const result = await api.generatePlanet(seed, onsetGa);
+      if (!isCurrent()) return;
+      totalTickCount = 0;
+
+      // The old planet's cross-section means nothing on the new one.
+      closeCrossSection();
+
+      await refreshDisplay({ plateTectonicsOnsetMa: -onsetGa * 1000, ...result }, isCurrent);
+
+      api.reportClientPerf('client_planet_generate', {
+        seed: result.seed,
+        plateCount: result.plateCount,
+        hotspotCount: result.hotspotCount,
+        timeMa: result.timeMa,
+        triangleCount: renderer.getTriangleCount(),
+      });
+    } catch (err) {
+      reportError('Failed to generate planet:', err);
+    }
+  });
 }
 
 // Parse seed from URL fragment if available
@@ -168,104 +248,54 @@ function seedFromURL(): number | null {
   return null;
 }
 
+/** Waits between attempts to reach the backend at startup (ms). */
+const STARTUP_RETRY_DELAYS_MS = [500, 1000, 2000];
+
 /**
- * Reconnect to an existing planet running on the backend without regenerating.
- * Fetches and displays all current state.
+ * Show the planet the backend already has, or generate one if it has none. When
+ * the backend cannot be reached nothing is generated, since that could replace a
+ * running planet; the hub's onConnected handler tries again later.
  */
-async function doReconnectPlanet(seed: number, timeMa: number, onsetMa?: number): Promise<void> {
-  try {
-    if (onsetMa !== undefined) {
-      applyPlateTectonicsRegime(onsetMa, timeMa);
-    } else {
-      simTimeMa = timeMa;
+async function loadPlanet(): Promise<void> {
+  let generate = false;
+  await stateQueue.run(async (isCurrent) => {
+    try {
+      const status = await withRetry(api.getPlanetStatus, STARTUP_RETRY_DELAYS_MS);
+      if (status.exists) {
+        await withRetry(() => refreshDisplay(status, isCurrent), STARTUP_RETRY_DELAYS_MS);
+      } else {
+        generate = isCurrent();
+      }
+    } catch (err) {
+      reportError('Failed to load the planet from the backend:', err);
     }
-
-    // Fetch current display data from backend
-    const [heightData, plateData, tempData, precipData] = await Promise.all([
-      api.getHeightMap(),
-      api.getPlateMap(),
-      api.getTemperatureMap(),
-      api.getPrecipitationMap(),
-    ]);
-
-    const heightMap = new Float32Array(heightData);
-    const plateMap = new Uint16Array(plateData);
-
-    lastStateBundle = {
-      heightMap,
-      temperatureMap: new Float32Array(tempData),
-      precipitationMap: new Float32Array(precipData),
-    };
-
-    renderer.updateHeightMap(heightMap, GRID_SIZE);
-    renderer.updatePlateMap(plateMap, GRID_SIZE);
-
-    renderer.updateBiomeBaseMap(
-      new Float32Array(tempData),
-      new Float32Array(precipData),
-      heightMap,
-      GRID_SIZE,
-    );
-
-    shell.setSeed(seed);
-    shell.setTriangleCount(renderer.getTriangleCount());
-    setSimTimeFromBackend(simTimeMa);
-    shell.setTimelineCursor(4500 + simTimeMa);
-
-    api.listSnapshots().then((info) => {
-      shell.setLoadStateEnabled(info.count > 0);
-    }).catch(() => {/* ignore */});
-
-    api.getComputeInfo().then((info) => {
-      shell.setComputeMode(info.isGpu, info.deviceName, info.memoryMb ?? 0, renderer.getWebGLRendererInfo());
-    }).catch(() => {/* backend may not be ready yet – ignore */});
-
-    api.fetchFeatureLabels()
-      .then((labels) => labelRenderer.setLabels(labels))
-      .catch(() => {/* labels are non-critical */});
-
-    void refreshEventLayerTypes();
-
-    window.location.hash = `seed=${seed}`;
-  } catch (err) {
-    console.error('Failed to reconnect to planet:', err);
-    // Fallback: generate a new planet if reconnection fails
-    return await doGeneratePlanet(seedFromURL() ?? randomSeed());
-  }
+  });
+  if (generate) await doGeneratePlanet(seedFromURL() ?? randomSeed());
 }
 
-// On initial load, check if the backend already has a planet running.
-// Only generate a new planet if no planet exists.
-(async () => {
+async function startSession(): Promise<void> {
+  await loadPlanet();
   try {
-    const status = await api.getPlanetStatus();
-    if (status.exists) {
-      await doReconnectPlanet(status.seed, status.timeMa, status.plateTectonicsOnsetMa);
-    } else {
-      await doGeneratePlanet(seedFromURL() ?? randomSeed());
-    }
-    api.getDiagnosticsSession()
-      .then((info) => {
-        console.info(`[GeoTime] Performance session log: ${info.logPath}`);
-        api.reportClientPerf('client_session_start', {
-          userAgent: navigator.userAgent,
-          viewport: { width: window.innerWidth, height: window.innerHeight },
-          devicePixelRatio: window.devicePixelRatio,
-          logPath: info.logPath,
-        });
-      })
-      .catch(() => {/* diagnostics optional at startup */});
+    const info = await api.getDiagnosticsSession();
+    console.info(`[GeoTime] Performance session log: ${info.logPath}`);
+    api.reportClientPerf('client_session_start', {
+      userAgent: navigator.userAgent,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      devicePixelRatio: window.devicePixelRatio,
+      logPath: info.logPath,
+    });
   } catch {
-    // Backend may not be reachable; generate a fresh planet
-    await doGeneratePlanet(seedFromURL() ?? randomSeed());
+    /* diagnostics optional at startup */
   }
-})();
+}
 
 // ── Cross-Section Draw Mode ─────────────────────────────────────────────────
 
 let drawModeActive = false;
 let drawPoints: LatLon[] = [];
 let lastCrossSectionProfile: api.CrossSectionProfile | null = null;
+/** Path of the cross-section on display, for refreshing it. */
+let crossSectionPath: LatLon[] = [];
 
 /** Sync draw-mode UI and disable globe rotation while placing cross-section points. */
 function syncDrawModeUi(): void {
@@ -293,6 +323,33 @@ function renderCrossSectionToPanel(profile: api.CrossSectionProfile, showLabels:
   }, canvas);
 }
 
+/** Fetch the cross-section along `crossSectionPath` and show it. */
+async function refreshCrossSection(): Promise<void> {
+  if (crossSectionPath.length < 2) return;
+  const isLatest = crossSectionRequests.begin();
+  try {
+    const profile = await api.getCrossSection(crossSectionPath);
+    if (!isLatest()) return;
+    lastCrossSectionProfile = profile;
+    shell.showCrossSection();
+    renderCrossSectionToPanel(profile, shell.areLabelsVisible());
+  } catch (err) {
+    if (isLatest()) reportError('Cross-section request failed:', err);
+  }
+}
+
+/** Forget the cross-section, including one being drawn or still loading. */
+function closeCrossSection(): void {
+  crossSectionRequests.invalidate();
+  shell.hideCrossSection();
+  lastCrossSectionProfile = null;
+  crossSectionPath = [];
+  drawModeActive = false;
+  drawPoints = [];
+  crossSectionZoom = 1;
+  syncDrawModeUi();
+}
+
 shell.onDrawMode(() => {
   drawModeActive = !drawModeActive;
   if (drawModeActive) {
@@ -317,13 +374,7 @@ shell.onExportPng(() => {
   link.click();
 });
 
-shell.onCloseCrossSection(() => {
-  lastCrossSectionProfile = null;
-  drawModeActive = false;
-  drawPoints = [];
-  crossSectionZoom = 1;
-  syncDrawModeUi();
-});
+shell.onCloseCrossSection(closeCrossSection);
 
 shell.onCrossSectionZoomIn(() => {
   crossSectionZoom = Math.min(4, crossSectionZoom + 0.5);
@@ -361,37 +412,17 @@ function logLayerMapStats(layer: string, stats: MapStats): void {
   );
 }
 
-async function fetchMapFloat32(
+/** Return the cached map if there is one, else fetch it. */
+async function loadLayerMap(
   layer: string,
   cached: Float32Array | undefined,
-  _fetchBinary: () => Promise<ArrayBuffer>,
-  fetchJson: () => Promise<number[]>,
+  fetchMap: (signal?: AbortSignal) => Promise<Float32Array>,
+  signal?: AbortSignal,
 ): Promise<Float32Array> {
-  if (cached) {
-    logLayerMapStats(layer, computeMapStats(cached));
-    return cached;
-  }
-  // Individual /binary endpoints return MessagePack, not raw float32 bytes.
-  // Only /api/state/bundle/binary uses a raw layout — decode maps via JSON here.
-  const json = await fetchJson();
-  const arr = Float32Array.from(json);
-  logLayerMapStats(layer, computeMapStats(arr));
-  return arr;
+  const data = cached ?? await fetchMap(signal);
+  logLayerMapStats(layer, computeMapStats(data));
+  return data;
 }
-
-// ── Rock type / soil order enum maps (must match backend Enums.cs) ─────────
-
-const ROCK_TYPE_NAMES: Record<number, string> = {
-  0: 'Basalt', 1: 'Granite', 2: 'Sandstone', 3: 'Limestone', 4: 'Shale',
-  5: 'Marble', 6: 'Quartzite', 7: 'Gneiss', 8: 'Peridotite', 9: 'Andesite',
-  10: 'Rhyolite', 11: 'Chalk', 12: 'Coal', 13: 'Oil Shale',
-};
-
-const SOIL_ORDER_NAMES: Record<number, string> = {
-  0: 'None', 1: 'Alfisols', 2: 'Andisols', 3: 'Aridisols', 4: 'Entisols',
-  5: 'Gelisols', 6: 'Histosols', 7: 'Inceptisols', 8: 'Mollisols',
-  9: 'Oxisols', 10: 'Spodosols', 11: 'Ultisols', 12: 'Vertisols',
-};
 
 // ── Layer legend definitions ──────────────────────────────────────────────────
 
@@ -606,10 +637,6 @@ function renderWeatherPattern(result: api.WeatherPatternResult): Uint8Array {
   return rgba;
 }
 
-/**
- * Fetch map data for a specific non-plate layer and convert to a displayable RGBA texture.
- * Returns `null` for layers whose texture update is handled internally (e.g. 'biome').
- */
 async function refreshEventLayerTypes(): Promise<void> {
   try {
     const types = await api.fetchEventLayerTypes();
@@ -619,111 +646,87 @@ async function refreshEventLayerTypes(): Promise<void> {
   }
 }
 
-async function fetchLayerRgba(layer: string): Promise<Uint8Array | null> {
-  if (layer === 'temperature') {
-    const data = await fetchMapFloat32(
-      'temperature',
-      lastStateBundle?.temperatureMap,
-      api.getTemperatureMapBinary,
-      api.getTemperatureMap,
-    );
-    return buildScalarLayerRgba(data, temperatureColor, -40, 45, 180);
+/** Data overlays that colour a single scalar field. */
+const SCALAR_LAYERS: Record<string, {
+  cached?: keyof api.StateBundle;
+  fetchMap: (signal?: AbortSignal) => Promise<Float32Array>;
+  toRgba: (data: Float32Array) => Uint8Array;
+}> = {
+  temperature: {
+    cached: 'temperatureMap',
+    fetchMap: api.getTemperatureMap,
+    toRgba: (d) => buildScalarLayerRgba(d, temperatureColor, -40, 45, 180),
+  },
+  precipitation: {
+    cached: 'precipitationMap',
+    fetchMap: api.getPrecipitationMap,
+    toRgba: (d) => buildScalarLayerRgba(d, precipitationColor, 0, 2500, 180),
+  },
+  clouds: {
+    cached: 'precipitationMap',
+    fetchMap: api.getPrecipitationMap,
+    toRgba: (d) => buildScalarLayerRgba(d, cloudColor, 0, 2500, 160),
+  },
+  biomass: {
+    fetchMap: api.getBiomassMap,
+    toRgba: (d) => buildScalarLayerRgba(d, biomassColor, 0, 12, 180),
+  },
+  biomatter: {
+    fetchMap: api.getBiomatterMap,
+    toRgba: (d) => buildScalarLayerRgba(d, biomatterColor, 0, 3, 185),
+  },
+  'organic-carbon': {
+    fetchMap: api.getOrganicCarbonMap,
+    toRgba: (d) => buildScalarLayerRgba(d, organicCarbonColor, 0, 5, 185),
+  },
+  topo: {
+    cached: 'heightMap',
+    fetchMap: api.getHeightMap,
+    toRgba: buildTopoLayerRgba,
+  },
+};
+
+/**
+ * Fetch the data for a non-plate overlay and return a function that draws it.
+ * Nothing is drawn here, so the caller can drop a response that arrives after
+ * the user has moved on to another layer.
+ */
+async function fetchLayerPaint(layer: string, signal?: AbortSignal): Promise<() => void> {
+  if (layer === 'weather') {
+    const result = await api.getWeatherPattern(weatherMonth, signal);
+    return () => {
+      lastWeatherResult = result;
+      renderer.updateColorMap(renderWeatherPattern(result), GRID_SIZE);
+      if (shell.isWindActive()) {
+        renderer.startWindAnimation(result.windU, result.windV, GRID_SIZE);
+      }
+    };
   }
-  if (layer === 'precipitation') {
-    const data = await fetchMapFloat32(
-      'precipitation',
-      lastStateBundle?.precipitationMap,
-      api.getPrecipitationMapBinary,
-      api.getPrecipitationMap,
-    );
-    return buildScalarLayerRgba(data, precipitationColor, 0, 2500, 180);
+
+  const scalar = SCALAR_LAYERS[layer];
+  if (scalar) {
+    const cached = scalar.cached && lastStateBundle?.[scalar.cached];
+    const rgba = scalar.toRgba(await loadLayerMap(layer, cached, scalar.fetchMap, signal));
+    return () => renderer.updateColorMap(rgba, GRID_SIZE);
   }
-  if (layer === 'clouds') {
-    const data = await fetchMapFloat32(
-      'clouds',
-      lastStateBundle?.precipitationMap,
-      api.getPrecipitationMapBinary,
-      api.getPrecipitationMap,
-    );
-    return buildScalarLayerRgba(data, cloudColor, 0, 2500, 160);
-  }
-  if (layer === 'biomass') {
-    const data = await fetchMapFloat32(
-      'biomass',
-      undefined,
-      api.getBiomassMapBinary,
-      api.getBiomassMap,
-    );
-    return buildScalarLayerRgba(data, biomassColor, 0, 12, 180);
-  }
-  if (layer === 'biomatter') {
-    const data = await fetchMapFloat32(
-      'biomatter',
-      undefined,
-      api.getBiomatterMapBinary,
-      api.getBiomatterMap,
-    );
-    return buildScalarLayerRgba(data, biomatterColor, 0, 3, 185);
-  }
-  if (layer === 'organic-carbon') {
-    const data = await fetchMapFloat32(
-      'organic-carbon',
-      undefined,
-      api.getOrganicCarbonMapBinary,
-      api.getOrganicCarbonMap,
-    );
-    return buildScalarLayerRgba(data, organicCarbonColor, 0, 5, 185);
-  }
-  if (layer === 'topo') {
-    const data = await fetchMapFloat32(
-      'topo',
-      lastStateBundle?.heightMap,
-      api.getHeightMapBinary,
-      api.getHeightMap,
-    );
-    return buildTopoLayerRgba(data);
-  }
-  if (layer === 'biome') {
-    const tempData = await fetchMapFloat32(
-      'biome.temperature',
-      lastStateBundle?.temperatureMap,
-      api.getTemperatureMapBinary,
-      api.getTemperatureMap,
-    );
-    const precipData = await fetchMapFloat32(
-      'biome.precipitation',
-      lastStateBundle?.precipitationMap,
-      api.getPrecipitationMapBinary,
-      api.getPrecipitationMap,
-    );
-    renderer.updateClimateMap(tempData, precipData, GRID_SIZE);
-    return null;
-  }
+
   if (layer === 'soil') {
-    const soilData = await api.getSoilMap();
+    const soilData = await api.getSoilMap(signal);
     logLayerMapStats('soil', computeMapStats(soilData));
     const rgba = new Uint8Array(GRID_SIZE * GRID_SIZE * 4);
     for (let i = 0; i < soilData.length; i++) {
       const [r, g, b] = soilOrderColor(soilData[i]);
       rgba[i * 4] = r; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = b; rgba[i * 4 + 3] = 200;
     }
-    return rgba;
+    return () => renderer.updateColorMap(rgba, GRID_SIZE);
   }
 
-  const tempData = await fetchMapFloat32(
-    'fallback.temperature',
-    lastStateBundle?.temperatureMap,
-    api.getTemperatureMapBinary,
-    api.getTemperatureMap,
-  );
-  const precipData = await fetchMapFloat32(
-    'fallback.precipitation',
-    lastStateBundle?.precipitationMap,
-    api.getPrecipitationMapBinary,
-    api.getPrecipitationMap,
-  );
-  renderer.updateClimateMap(tempData, precipData, GRID_SIZE);
-  return null;
+  // 'biome', and the fallback for unknown layers
+  const [tempData, precipData] = await Promise.all([
+    loadLayerMap('biome.temperature', lastStateBundle?.temperatureMap, api.getTemperatureMap, signal),
+    loadLayerMap('biome.precipitation', lastStateBundle?.precipitationMap, api.getPrecipitationMap, signal),
+  ]);
+  return () => renderer.updateClimateMap(tempData, precipData, GRID_SIZE);
 }
 
 // Layers that replace each other when activated (only one visible at a time).
@@ -735,61 +738,43 @@ const MUTUALLY_EXCLUSIVE_LAYERS = [
 async function applyLayerToggle(layer: string, active: boolean): Promise<void> {
   if (layer === 'labels') {
     labelRenderer.setVisible(active);
+    if (active) void refreshLabels();
     return;
   }
 
+  // Issued by onLayerToggle; a newer toggle makes this one's response stale.
+  const isLatest = layerRequests.observe();
+
   if (layer === 'plates') {
-    if (active) {
-      const [plateData, sutureData] = await Promise.all([
-        api.getPlateMap(),
-        api.getSutureMap(),
-      ]);
-      renderer.updatePlateMap(new Uint16Array(plateData), GRID_SIZE);
-      renderer.updateSutureMap(new Uint8Array(sutureData), GRID_SIZE);
-    }
-    renderer.setPlateOverlayMuted(simTimeMa < plateTectonicsOnsetMa);
+    if (active) await showPlateMaps(isLatest);
+    if (!isLatest()) return;
     renderer.setPlateOverlayVisible(active);
-  } else if (layer === 'weather') {
-    if (active) {
-      activeDataLayers.add(layer);
+  } else if (active) {
+    activeDataLayers.add(layer);
+    if (layer === 'weather') {
       if (!paused) {
-        paused = true;
-        shell.setPaused(true);
+        setSimPaused(true);
         weatherLayerPausedSim = true;
       }
       shell.showWeatherMonthSelector(weatherMonth);
-      const result = await api.getWeatherPattern(weatherMonth);
-      lastWeatherResult = result;
-      const rgba = renderWeatherPattern(result);
-      renderer.updateColorMap(rgba, GRID_SIZE);
-      renderer.setBiomeOverlayVisible(true);
-    } else {
-      activeDataLayers.delete(layer);
+    }
+    const paint = await fetchLayerPaint(layer);
+    if (!isLatest()) return;
+    paint();
+    renderer.setBiomeOverlayVisible(true);
+  } else {
+    activeDataLayers.delete(layer);
+    if (layer === 'weather') {
       shell.hideWeatherMonthSelector();
       renderer.stopWindAnimation();
       lastWeatherResult = null;
       if (weatherLayerPausedSim) {
-        paused = false;
-        shell.setPaused(false);
         weatherLayerPausedSim = false;
-      }
-      if (activeDataLayers.size === 0) {
-        renderer.setBiomeOverlayVisible(false);
+        setSimPaused(false);
       }
     }
-  } else {
-    if (active) {
-      activeDataLayers.add(layer);
-      const rgba = await fetchLayerRgba(layer);
-      if (rgba !== null) {
-        renderer.updateColorMap(rgba, GRID_SIZE);
-      }
-      renderer.setBiomeOverlayVisible(true);
-    } else {
-      activeDataLayers.delete(layer);
-      if (activeDataLayers.size === 0) {
-        renderer.setBiomeOverlayVisible(false);
-      }
+    if (activeDataLayers.size === 0) {
+      renderer.setBiomeOverlayVisible(false);
     }
   }
 
@@ -820,40 +805,42 @@ async function applyLayerToggle(layer: string, active: boolean): Promise<void> {
 }
 
 shell.onLayerToggle(async (layer: string, active: boolean) => {
+  const exclusive = (MUTUALLY_EXCLUSIVE_LAYERS as readonly string[]).includes(layer);
+  const isLatest = exclusive ? layerRequests.begin() : layerRequests.observe();
   try {
-    if (
-      active
-      && (MUTUALLY_EXCLUSIVE_LAYERS as readonly string[]).includes(layer)
-    ) {
+    if (active && exclusive) {
       for (const other of MUTUALLY_EXCLUSIVE_LAYERS) {
         if (other !== layer && shell.isLayerActive(other)) {
           shell.setLayerActive(other, false);
           await applyLayerToggle(other, false);
         }
       }
+      if (!isLatest()) return;
     }
     await applyLayerToggle(layer, active);
   } catch (err) {
-    console.error(`Failed to toggle layer ${layer}:`, err);
+    if (!isLatest()) return;
+    reportError(`Failed to toggle layer ${layer}:`, err);
+    // Nothing was drawn: do not leave the button lit (or the sim paused by weather).
+    if (active) {
+      shell.setLayerActive(layer, false);
+      await applyLayerToggle(layer, false);
+    }
   }
 });
 
 // Re-fetch and display weather when month changes
 shell.onWeatherMonthChange(async (month: number) => {
   weatherMonth = month;
-  if (activeDataLayers.has('weather')) {
-    try {
-      const result = await api.getWeatherPattern(month);
-      lastWeatherResult = result;
-      const rgba = renderWeatherPattern(result);
-      renderer.updateColorMap(rgba, GRID_SIZE);
-      // Restart wind animation with new month's data if it is currently active
-      if (renderer.isWindAnimationActive()) {
-        renderer.startWindAnimation(result.windU, result.windV, GRID_SIZE);
-      }
-    } catch (err) {
-      console.error('Weather month change failed:', err);
-    }
+  if (!activeDataLayers.has('weather')) return;
+  const isLatest = layerRequests.begin();
+  try {
+    const paint = await fetchLayerPaint('weather');
+    if (!isLatest()) return;
+    paint();
+    renderer.setBiomeOverlayVisible(true);
+  } catch (err) {
+    if (isLatest()) reportError('Weather month change failed:', err);
   }
 });
 
@@ -884,22 +871,13 @@ function handleGlobePick(x: number, y: number): void {
     drawPoints.push(latLon);
 
     if (drawPoints.length >= 2) {
-      // Have enough points, request cross-section from backend
-      api.getCrossSection(drawPoints)
-        .then((profile) => {
-          lastCrossSectionProfile = profile;
-          shell.showCrossSection();
-          renderCrossSectionToPanel(profile, shell.areLabelsVisible());
-          drawModeActive = false;
-          drawPoints = [];
-          syncDrawModeUi();
-        })
-        .catch((err) => {
-          console.error('Cross-section request failed:', err);
-        });
-    } else {
-      syncDrawModeUi();
+      // Have enough points: leave draw mode and request the cross-section.
+      crossSectionPath = drawPoints;
+      drawModeActive = false;
+      drawPoints = [];
+      void refreshCrossSection();
     }
+    syncDrawModeUi();
     return;
   }
 
@@ -941,38 +919,36 @@ appEl.addEventListener('click', (e) => {
   const title = header?.querySelector('span');
   if (title?.textContent === '📍 Cell Info') {
     inspectPanelVisible = false;
+    inspectRequests.invalidate();
+    inspectRefreshPending = false;
   }
 });
 
 // ── Wire UI callbacks ───────────────────────────────────────────────────────
 
-shell.onAbortRequest(() => {
+/**
+ * Give up on the current advance request. runSimTick() clears up and schedules
+ * the next one once the cancelled fetch has settled.
+ */
+function abortSimRequest(): void {
   simRequestController?.abort();
-  simRequestController = null;
-  pendingSimRequest = false;
-  simRequestStartMs = 0;
   shell.setProgressText('');
   resetAgentStatuses();
-});
+}
+
+shell.onAbortRequest(abortSimRequest);
 
 shell.onNewPlanet(() => {
   doGeneratePlanet(randomSeed());
 });
 
 shell.onPauseToggle(() => {
-  const wasPaused = paused;
-  paused = !paused;
-  shell.setPaused(paused);
+  setSimPaused(!paused);
 
-  // Resume: kick the completion-driven sim loop (paused ticks do not self-reschedule).
-  if (wasPaused && !paused && !pendingSimRequest) {
-    scheduleSimTick(0);
-  }
-
-  // Clicking play while weather layer is active → deactivate weather layer
-  if (wasPaused && !paused && activeDataLayers.has('weather')) {
-    // Deactivate the weather layer via the layer toggle callback so it handles
-    // hiding the selector, resetting overlay, etc.
+  // Clicking play while the weather layer is active deactivates it. The layer
+  // must not un-pause again afterwards, so it no longer owns the pause.
+  if (!paused && activeDataLayers.has('weather')) {
+    weatherLayerPausedSim = false;
     shell.deactivateLayer('weather');
   }
 });
@@ -986,44 +962,25 @@ shell.onSaveState(async () => {
     await api.takeSnapshot();
     shell.setLoadStateEnabled(true);
   } catch (err) {
-    console.error('Save state failed:', err);
+    reportError('Save state failed:', err);
   }
 });
 
-shell.onLoadState(async () => {
+shell.onLoadState(() => stateQueue.run(async (isCurrent) => {
   try {
     // Restore the most recent snapshot
     const info = await api.listSnapshots();
-    if (info.count === 0) return;
-    const latestTime = Math.max(...info.times);
-    const result = await api.restoreSnapshot(latestTime);
-    simTimeMa = result.restoredTimeMa;
-    setSimTimeFromBackend(simTimeMa);
-    shell.setTimelineCursor(4500 + simTimeMa);
-
-    // Refresh display data after restore
-    const [heightData, tempData, precipData] = await Promise.all([
-      api.getHeightMap(),
-      api.getTemperatureMap(),
-      api.getPrecipitationMap(),
-    ]);
-    const heightMap = new Float32Array(heightData);
-    renderer.updateHeightMap(heightMap, GRID_SIZE);
-    renderer.updateBiomeBaseMap(
-      new Float32Array(tempData),
-      new Float32Array(precipData),
-      heightMap,
-      GRID_SIZE,
-    );
-
-    // Phase L6: refresh feature labels after snapshot restore.
-    api.fetchFeatureLabels()
-      .then((labels) => labelRenderer.setLabels(labels))
-      .catch(() => {/* non-critical */});
+    if (info.count > 0) {
+      await api.restoreSnapshot(Math.max(...info.times));
+    }
+    // Refresh even with nothing to restore: this may have superseded a "new
+    // planet" that changed the backend but never got to update the display.
+    if (!isCurrent()) return;
+    await refreshDisplay(await api.getSimulationTime(), isCurrent);
   } catch (err) {
-    console.error('Load state failed:', err);
+    reportError('Load state failed:', err);
   }
-});
+}));
 
 // Wire first-person mode indicator
 renderer.onCameraChange((isFirstPerson) => {
@@ -1037,15 +994,27 @@ shell.onLogOpen(() => {
 
 // ── LLM Settings Panel wiring (Phase D3) ────────────────────────────────────
 
+/** Waits between attempts to load the provider list (ms). */
+const LLM_RETRY_DELAYS_MS = [1000, 3000];
+let llmProvidersLoaded = false;
+
 /** Fetch the provider list and populate the LLM panel. */
 async function refreshLlmPanel(): Promise<void> {
   try {
-    const providers = await api.getLlmProviders();
+    const providers = await withRetry(api.getLlmProviders, LLM_RETRY_DELAYS_MS);
     shell.setLlmProviders(providers);
+    llmProvidersLoaded = true;
   } catch (err) {
-    console.error('Failed to load LLM providers:', err);
+    // Optional feature; opening the panel tries again.
+    llmProvidersLoaded = false;
+    if (!pageUnloading) console.warn('Failed to load LLM providers:', err);
   }
 }
+
+// Only when the last load failed: refreshing would discard a half-typed API key.
+shell.onLlmPanelOpen(() => {
+  if (!llmProvidersLoaded) void refreshLlmPanel();
+});
 
 // Wire provider selection / API-key apply
 shell.onLlmSettingsChanged(async (provider, settings) => {
@@ -1054,24 +1023,27 @@ shell.onLlmSettingsChanged(async (provider, settings) => {
     // Refresh panel to reflect new active state
     await refreshLlmPanel();
   } catch (err) {
-    console.error('Failed to set LLM provider:', err);
+    reportError('Failed to set LLM provider:', err);
   }
 });
+
+let llmSetupProgress: EventSource | null = null;
 
 // Wire local-provider setup flow
 shell.onLlmSetup(async (provider) => {
   try {
     await api.startLlmSetup(provider);
     // Open SSE stream for progress events
-    api.openLlmSetupProgress(provider, (event) => {
+    llmSetupProgress?.close();
+    llmSetupProgress = api.openLlmSetupProgress(provider, (event) => {
       shell.showLlmSetupProgress(event);
       if (event.isComplete) {
         // Refresh provider list now that setup is done
-        refreshLlmPanel().catch((err) => console.warn('Failed to refresh LLM panel after setup:', err));
+        void refreshLlmPanel();
       }
     });
   } catch (err) {
-    console.error(`LLM setup failed for ${provider}:`, err);
+    reportError(`LLM setup failed for ${provider}:`, err);
     shell.showLlmSetupProgress({
       step: 'Error',
       percentTotal: 0,
@@ -1084,7 +1056,7 @@ shell.onLlmSetup(async (provider) => {
 });
 
 // Fetch provider list once on startup so the panel is ready when opened
-refreshLlmPanel().catch((err) => console.debug('LLM panel refresh failed at startup (backend may not be ready):', err));
+void refreshLlmPanel();
 
 // ── Render loop ─────────────────────────────────────────────────────────────
 // The render loop now only handles display and periodically asks the backend
@@ -1093,21 +1065,6 @@ refreshLlmPanel().catch((err) => console.debug('LLM panel refresh failed at star
 let lastTime = performance.now();
 let frameCount = 0;
 let fpsAccum = 0;
-
-/** P0-2: Minimum delay between simulation advance attempts (ms). */
-const SIM_MIN_POLL_MS = 200;
-/** Safety margin over last measured backend tick duration. */
-const SIM_POLL_FACTOR = 1.05;
-/** Default poll delay before first tick stats are known. */
-const SIM_DEFAULT_POLL_MS = 500;
-
-/** Compute the next sim poll delay from the last backend tick duration. */
-function computeSimPollDelayMs(lastTotalMs: number | null | undefined): number {
-  if (lastTotalMs == null || lastTotalMs <= 0 || !Number.isFinite(lastTotalMs)) {
-    return SIM_DEFAULT_POLL_MS;
-  }
-  return Math.max(SIM_MIN_POLL_MS, Math.round(lastTotalMs * SIM_POLL_FACTOR));
-}
 
 /** Active completion-driven sim poll timer (independent of rAF). */
 let simPollTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1124,20 +1081,33 @@ function scheduleSimTick(delayMs?: number): void {
   }, delay);
 }
 
+/** Restart the sim clock so time spent paused or loading is not simulated. */
+function restartSimClock(): void {
+  lastSimDispatchMs = performance.now();
+  // A tick still in flight schedules the next one itself.
+  if (!pendingSimRequest) scheduleSimTick(SIM_MIN_POLL_MS);
+}
+
+function setSimPaused(next: boolean): void {
+  if (paused === next) return;
+  paused = next;
+  shell.setPaused(next);
+  if (!next) restartSimClock();
+}
+
 /** Flag to prevent overlapping backend requests. */
 let pendingSimRequest = false;
 /** Timestamp (ms) when the current sim request was dispatched. */
 let simRequestStartMs = 0;
 /** AbortController for the in-flight simulation advance fetch. */
 let simRequestController: AbortController | null = null;
+/** Settles when the current tick, including its display refresh, is finished. */
+let inFlightTick: Promise<void> = Promise.resolve();
 
 /** Cell index of the currently pinned inspect cell (–1 = none). */
 let selectedCellIndex = -1;
 let selectedCellLat   = 0;
 let selectedCellLon   = 0;
-
-/** P1-3: Minimum ms between auto-refresh inspect API calls during simulation. */
-const INSPECT_REFRESH_INTERVAL_MS = 5000;
 
 /** Whether the inspect panel is currently shown (false after user closes it). */
 let inspectPanelVisible = false;
@@ -1145,22 +1115,6 @@ let inspectPanelVisible = false;
 let lastInspectRefreshMs = 0;
 /** In-flight inspect request guard. */
 let inspectRefreshPending = false;
-
-/** P1-3: Whether a throttled auto-refresh should run after a non-skipped advance. */
-function shouldAutoRefreshInspectCell(
-  panelVisible: boolean,
-  cellIndex: number,
-  nowMs: number,
-  lastRefreshMs: number,
-  pending: boolean,
-  intervalMs: number,
-): boolean {
-  if (cellIndex < 0) return false;
-  if (!panelVisible) return false;
-  if (pending) return false;
-  if (nowMs - lastRefreshMs < intervalMs) return false;
-  return true;
-}
 
 /** Last tick timing stats for the log panel. */
 let lastTickStats: api.TickStats | null = null;
@@ -1192,21 +1146,23 @@ function refreshInspectCell(options?: { force?: boolean }): void {
   const lat = selectedCellLat;
   const lon = selectedCellLon;
   const cellIndex = selectedCellIndex;
+  const isLatest = inspectRequests.begin();
   inspectRefreshPending = true;
   lastInspectRefreshMs = performance.now();
 
   api.inspectCell(cellIndex)
     .then((info) => {
+      if (!isLatest()) return; // another cell was picked, or the panel was closed
       inspectRefreshPending = false;
       shell.showInspectPanel({
         lat,
         lon,
         elevation: info.height,
         crustThickness: info.crustThickness,
-        rockType: ROCK_TYPE_NAMES[info.rockType] ?? `Type ${info.rockType}`,
+        rockType: getRockName(info.rockType),
         rockAge: info.rockAge,
         plateId: info.plateId,
-        soilOrder: SOIL_ORDER_NAMES[info.soilType] ?? `Order ${info.soilType}`,
+        soilOrder: getSoilName(info.soilType) || 'None',
         soilDepth: info.soilDepth,
         temperature: info.temperature,
         precipitation: info.precipitation,
@@ -1217,20 +1173,31 @@ function refreshInspectCell(options?: { force?: boolean }): void {
       });
     })
     .catch((err) => {
+      if (!isLatest()) return;
       inspectRefreshPending = false;
-      console.error('Cell inspect failed:', err);
+      reportError('Cell inspect failed:', err);
     });
 }
 
 // ── Description Modal (Phase D5) ────────────────────────────────────────────
 
 let cancelDescriptionStream: (() => void) | null = null;
+const descriptionRequests = new LatestRequest();
+
+/** Stop the stream and drop whatever is still on its way. */
+function cancelDescription(): void {
+  descriptionRequests.invalidate();
+  cancelDescriptionStream?.();
+  cancelDescriptionStream = null;
+}
+
+shell.onDescribeClose(cancelDescription);
 
 shell.onDescribeOpen(() => {
   if (selectedCellIndex < 0) return;
 
-  cancelDescriptionStream?.();
-  cancelDescriptionStream = null;
+  cancelDescription();
+  const isLatest = descriptionRequests.begin();
 
   const cellIndex = selectedCellIndex;
   shell.showDescriptionModal();
@@ -1239,17 +1206,18 @@ shell.onDescribeOpen(() => {
   let settled = false;
 
   const fallbackToBatch = (reason: unknown) => {
-    if (settled) return;
+    if (settled || !isLatest()) return;
     settled = true;
     cancelDescriptionStream = null;
     console.warn('Description stream failed; falling back to batch response:', reason);
     shell.showDescriptionModal();
     api.describeCell(cellIndex)
       .then((resp) => {
-        shell.populateDescriptionModal(resp);
+        if (isLatest()) shell.populateDescriptionModal(resp);
       })
       .catch((err) => {
-        console.error('Description failed:', err);
+        if (!isLatest()) return;
+        reportError('Description failed:', err);
         shell.showDescriptionError('Description generation failed. Check the backend logs for details.');
       });
   };
@@ -1257,11 +1225,12 @@ shell.onDescribeOpen(() => {
   cancelDescriptionStream = api.describeStream(
     cellIndex,
     (token) => {
+      if (!isLatest()) return;
       receivedToken = true;
       shell.appendDescriptionToken(token);
     },
     () => {
-      if (settled) return;
+      if (settled || !isLatest()) return;
       if (!receivedToken) {
         fallbackToBatch(new Error('Description stream ended without content'));
         return;
@@ -1275,19 +1244,35 @@ shell.onDescribeOpen(() => {
 
 // ── Event Layer Overlay (Phase D6) ──────────────────────────────────────────
 
-shell.onEventLayerChange(async (eventType: string | null) => {
-  if (!eventType) {
+/** Event type on display, or null when the overlay is off. */
+let activeEventLayer: string | null = null;
+let lastEventLayerRefreshMs = 0;
+/** Minimum ms between event-layer refreshes during simulation (the map is costly to build). */
+const EVENT_LAYER_REFRESH_INTERVAL_MS = 5000;
+
+async function refreshEventLayer(): Promise<void> {
+  const eventType = activeEventLayer;
+  const isLatest = eventLayerRequests.begin();
+  if (eventType === null) {
     renderer.setEventLayerVisible(false);
     return;
   }
+  lastEventLayerRefreshMs = performance.now();
   try {
     const values = await api.fetchEventLayerMap(eventType);
+    if (!isLatest()) return;
     renderer.updateEventLayerMap(values, GRID_SIZE, eventType);
     renderer.setEventLayerVisible(true);
   } catch (err) {
-    console.error('Event layer fetch failed:', err);
+    if (!isLatest()) return;
+    reportError('Event layer fetch failed:', err);
     renderer.setEventLayerVisible(false);
   }
+}
+
+shell.onEventLayerChange((eventType: string | null) => {
+  activeEventLayer = eventType || null;
+  void refreshEventLayer();
 });
 
 // ── Agent status tracking ───────────────────────────────────────────────────
@@ -1410,6 +1395,11 @@ const PHASE_LABELS: Record<string, string> = {
 
 const simSocket = api.createSimulationSocket({
   onConnected: (event) => {
+    // Also fires on reconnect. If the backend started late, restarted or was given
+    // another planet meanwhile, what is on screen is no longer what it is running.
+    if (event.seed !== displayedSeed && !stateQueue.busy) {
+      void loadPlanet();
+    }
     if (event.plateTectonicsOnsetMa !== undefined) {
       applyPlateTectonicsRegime(event.plateTectonicsOnsetMa, event.timeMa);
     }
@@ -1422,29 +1412,28 @@ const simSocket = api.createSimulationSocket({
     // Only update progress text while an advance is in flight, to avoid
     // late-arriving SignalR messages overwriting the cleared state after the
     // REST response has already been processed.
-    if (pendingSimRequest) {
+    if (pendingSimRequest && !stateQueue.busy) {
       shell.setProgressText(PHASE_LABELS[event.phase] ?? '');
     }
     updateAgentStatuses(event.phase);
   },
   onTick: (event) => {
-    setSimTimeFromBackend(event.timeMa);
+    if (!stateQueue.busy) setSimTimeFromBackend(event.timeMa);
   },
   onFeaturesUpdated: (event) => {
     // Phase L6: merge changed labels into the renderer's cache.
     // We do a full refresh via the REST endpoint to ensure consistency;
     // the SignalR payload is used only to trigger the refresh.
     if (labelRenderer.isVisible() && event.labels.length > 0) {
-      api.fetchFeatureLabels()
-        .then((labels) => labelRenderer.setLabels(labels))
-        .catch(() => {/* non-critical */});
+      void refreshLabels();
     }
   },
   // S8: Handle incremental height-map updates pushed mid-tick.
   // This allows the globe to show terrain changes (tectonic collision, erosion)
   // before the full tick completes, giving visual feedback during long ticks.
   onIncrementalStateData: (event) => {
-    if (!pendingSimRequest) return; // ignore stale mid-tick updates
+    // Ignore stale mid-tick updates, and those of a planet about to be replaced.
+    if (!pendingSimRequest || stateQueue.busy) return;
     try {
       const heightMap = new Float32Array(event.heightMap);
       if (heightMap.length === GRID_SIZE * GRID_SIZE) {
@@ -1459,6 +1448,10 @@ const simSocket = api.createSimulationSocket({
 
 // Connect with a short retry delay — the backend may not be ready immediately.
 setTimeout(() => simSocket.connect(), 500);
+window.addEventListener('pagehide', () => simSocket.disconnect());
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted) simSocket.connect(); // restored from the back/forward cache
+});
 
 // ── Simulation tick loop (completion-driven setTimeout, independent of rAF) ─
 // Schedules the next advance after each request completes so poll rate tracks
@@ -1469,25 +1462,31 @@ setTimeout(() => simSocket.connect(), 500);
 let lastSimDispatchMs = performance.now();
 
 function simTick(): void {
-  if (pendingSimRequest) return;
-
-  if (paused) {
-    scheduleSimTick(SIM_MIN_POLL_MS);
-    return;
-  }
+  // Whoever clears these conditions schedules the next tick.
+  if (pendingSimRequest || paused || stateQueue.busy) return;
 
   const nowMs = performance.now();
-  const dtMs = nowMs - lastSimDispatchMs;
+  const deltaMa = computeAdvanceDeltaMa(nowMs, lastSimDispatchMs, simRate);
   lastSimDispatchMs = nowMs;
-
-  const deltaMa = (dtMs / 1000) * simRate;
-  if (deltaMa <= 0) {
+  if (deltaMa <= 0 || displayedSeed === null) {
     scheduleSimTick(SIM_MIN_POLL_MS);
     return;
   }
+
+  inFlightTick = runSimTick(deltaMa);
+}
+
+/** Advance the backend once and refresh the display. Never rejects. */
+async function runSimTick(deltaMa: number): Promise<void> {
+  // False once a new planet or restore has been requested: from then on this
+  // tick's results describe a state that is being thrown away.
+  const isCurrent = stateQueue.observe();
+  const controller = new AbortController();
+  const { signal } = controller;
 
   pendingSimRequest = true;
   simRequestStartMs = performance.now();
+  simRequestController = controller;
 
   shell.setProgressText('⏳ Advancing…');
   // Mark all agents as running immediately so the panel shows activity during the request.
@@ -1495,130 +1494,107 @@ function simTick(): void {
     agentStatuses[key] = 'running';
   }
   shell.updateAgentStatuses(agentStatuses);
-  simRequestController = new AbortController();
-  api.advanceSimulation(deltaMa, simRequestController.signal)
-    .then(async (result) => {
-      const advanceWallMs = Math.round(performance.now() - simRequestStartMs);
 
-      // P0-1: No new tick from this request — skip bundle + perf telemetry, but still
-      // sync time/tick from the response (concurrent tick may have advanced state).
-      if (result.skipped) {
-        setSimTimeFromBackend(result.timeMa);
-        shell.setTimelineCursor(4500 + simTimeMa);
-        if (result.tickCount !== undefined) {
-          totalTickCount = result.tickCount;
-        }
-        shell.setProgressText('');
-        resetAgentStatuses();
-        return;
-      }
+  try {
+    const result = await api.advanceSimulation(deltaMa, signal);
+    if (!isCurrent()) return;
+    const advanceWallMs = Math.round(performance.now() - simRequestStartMs);
 
-      setSimTimeFromBackend(result.timeMa);
-      shell.setTimelineCursor(4500 + simTimeMa);
-      shell.setProgressText('');
+    setSimTimeFromBackend(result.timeMa);
+    shell.setTimelineCursor(4500 + simTimeMa);
+    shell.setProgressText('');
+    if (result.tickCount !== undefined) {
+      totalTickCount = result.tickCount;
+    }
 
-      // Update timing stats and tick count.
-      if (result.stats) {
-        lastTickStats = result.stats;
-      }
-      if (result.tickCount !== undefined) {
-        totalTickCount = result.tickCount;
-      }
-      // Use stats from response to update the agent panel with last-tick timing.
-      updateAgentStatusesFromStats(lastTickStats);
+    // P0-1: No new tick from this request — skip bundle + perf telemetry. Time and
+    // tick count are still synced above (concurrent tick may have advanced state).
+    if (result.skipped) {
+      resetAgentStatuses();
+      return;
+    }
 
-      // Push tick stats into the advanced log view history for charting.
-      if (lastTickStats) {
-        shell.pushTickHistory(lastTickStats, totalTickCount);
-      }
+    if (result.stats) {
+      lastTickStats = result.stats;
+    }
+    // Use stats from response to update the agent panel with last-tick timing.
+    updateAgentStatusesFromStats(lastTickStats);
 
-      // Refresh the log panel if it's open.
-      if (shell.isLogPanelOpen) {
-        refreshLogPanel();
-      }
+    // Push tick stats into the advanced log view history for charting.
+    if (lastTickStats) {
+      shell.pushTickHistory(lastTickStats, totalTickCount);
+    }
 
-      // Fetch updated height+temperature+precipitation in a single request.
-      const bundleStart = performance.now();
-      const bundle = await api.getStateBundle(GRID_SIZE * GRID_SIZE);
-      const bundleWallMs = Math.round(performance.now() - bundleStart);
-      lastStateBundle = bundle;
-      const heightMap = bundle.heightMap;
-      renderer.updateHeightMap(heightMap, GRID_SIZE);
+    // Refresh the log panel if it's open.
+    if (shell.isLogPanelOpen) {
+      refreshLogPanel();
+    }
 
-      // P1-3: Throttled auto-refresh — panel visible + pinned cell + interval elapsed.
-      refreshInspectCell();
+    // Fetch updated height+temperature+precipitation in a single request.
+    const bundleStart = performance.now();
+    const bundle = await api.getStateBundle(GRID_SIZE * GRID_SIZE, signal);
+    if (!isCurrent()) return;
+    const bundleWallMs = Math.round(performance.now() - bundleStart);
+    showStateBundle(bundle);
 
-      // Keep the biome base texture in sync for the default view.
-      if (activeDataLayers.size === 0) {
-        renderer.updateBiomeBaseMap(
-          bundle.temperatureMap,
-          bundle.precipitationMap,
-          heightMap,
-          GRID_SIZE,
-        );
-      }
+    // P1-3: Throttled auto-refresh — panel visible + pinned cell + interval elapsed.
+    refreshInspectCell();
 
-      // Re-render any active data overlays so they reflect the new state.
-      // This keeps the visual overlay in sync with the updated simulation.
-      let overlayWallMs = 0;
-      if (activeDataLayers.size > 0) {
-        const overlayStart = performance.now();
-        // Refresh the most-recently-activated overlay (the one currently visible).
-        const layers = [...activeDataLayers];
-        const layerToRefresh = layers[layers.length - 1];
-        if (layerToRefresh !== undefined) {
-          const rgba = await fetchLayerRgba(layerToRefresh);
-          if (rgba !== null) {
-            renderer.updateColorMap(rgba, GRID_SIZE);
-          }
-        }
-        overlayWallMs = Math.round(performance.now() - overlayStart);
-      }
+    // Re-render the active data overlay so it reflects the new state.
+    const overlayStart = performance.now();
+    await refreshActiveOverlay(isCurrent, signal);
+    if (!isCurrent()) return;
+    const overlayWallMs = Math.round(performance.now() - overlayStart);
 
-      if (shell.isLayerActive('plates')) {
-        const [plateData, sutureData] = await Promise.all([
-          api.getPlateMap(),
-          api.getSutureMap(),
-        ]);
-        renderer.updatePlateMap(new Uint16Array(plateData), GRID_SIZE);
-        renderer.updateSutureMap(new Uint8Array(sutureData), GRID_SIZE);
-      }
+    if (shell.isLayerActive('plates')) {
+      await showPlateMaps(isCurrent, signal);
+      if (!isCurrent()) return;
+    }
 
-      // Refresh event-layer type list (new deposits may appear after ticks).
-      void refreshEventLayerTypes();
+    if (labelRenderer.isVisible() && result.stats?.featureDetectionRan) {
+      void refreshLabels();
+    }
 
-      api.reportClientPerf('client_advance_cycle', {
-        deltaMa,
-        tickCount: totalTickCount,
-        timeMa: simTimeMa,
-        simRate,
-        paused,
-        advanceWallMs,
-        bundleWallMs,
-        overlayWallMs,
-        totalClientWallMs: advanceWallMs + bundleWallMs + overlayWallMs,
-        fps: lastMeasuredFps,
-        activeLayerCount: activeDataLayers.size,
-        stats: lastTickStats,
-      });
-    })
-    .catch((err: unknown) => {
-      if (err instanceof Error && err.name === 'AbortError') return; // user-initiated or timeout-based abort
-      console.error('Simulation advance failed:', err);
+    // Refresh event-layer type list and overlay (new deposits may appear after ticks).
+    void refreshEventLayerTypes();
+    if (
+      activeEventLayer !== null
+      && performance.now() - lastEventLayerRefreshMs >= EVENT_LAYER_REFRESH_INTERVAL_MS
+    ) {
+      void refreshEventLayer();
+    }
+
+    api.reportClientPerf('client_advance_cycle', {
+      deltaMa,
+      tickCount: totalTickCount,
+      timeMa: simTimeMa,
+      simRate,
+      paused,
+      advanceWallMs,
+      bundleWallMs,
+      overlayWallMs,
+      totalClientWallMs: advanceWallMs + bundleWallMs + overlayWallMs,
+      fps: lastMeasuredFps,
+      activeLayerCount: activeDataLayers.size,
+      stats: lastTickStats,
+    });
+  } catch (err) {
+    // The user aborted, or the state was replaced and this tick no longer matters.
+    if (signal.aborted || !isCurrent()) return;
+    reportError('Simulation advance failed:', err);
+    shell.setProgressText('');
+    resetAgentStatuses();
+  } finally {
+    pendingSimRequest = false;
+    simRequestController = null;
+    if (!isCurrent()) {
       shell.setProgressText('');
       resetAgentStatuses();
-    })
-    .finally(() => {
-      pendingSimRequest = false;
-      simRequestController = null;
-      if (!paused) {
-        scheduleSimTick();
-      }
-    });
+    }
+    // When paused or replacing the state, resuming restarts the loop.
+    if (!paused && !stateQueue.busy) scheduleSimTick();
+  }
 }
-
-// Start the completion-driven sim loop (independent of tab visibility).
-scheduleSimTick(SIM_DEFAULT_POLL_MS);
 
 function loop(now: number): void {
   requestAnimationFrame(loop);
@@ -1627,18 +1603,12 @@ function loop(now: number): void {
   lastTime = now;
 
   // Freeze detection: warn when a sim request is taking too long
-  if (pendingSimRequest) {
+  if (pendingSimRequest && !simRequestController?.signal.aborted) {
     const elapsedSec = Math.round((performance.now() - simRequestStartMs) / 1000);
-    if (elapsedSec >= 15) {
+    if (elapsedSec >= 60) {
+      abortSimRequest();
+    } else if (elapsedSec >= 15) {
       shell.setProgressText(`⚠️ Frozen? (${elapsedSec}s) — click to abort`);
-      if (elapsedSec >= 60) {
-        simRequestController?.abort();
-        simRequestController = null;
-        pendingSimRequest = false;
-        simRequestStartMs = 0;
-        shell.setProgressText('');
-        resetAgentStatuses();
-      }
     }
   }
 
@@ -1680,3 +1650,8 @@ function onResize(): void {
 window.addEventListener('resize', onResize);
 // Initial size sync
 onResize();
+
+// ── Startup ─────────────────────────────────────────────────────────────────
+// Last, so that everything above is initialised. The sim loop starts by itself
+// once the planet has loaded.
+void startSession();

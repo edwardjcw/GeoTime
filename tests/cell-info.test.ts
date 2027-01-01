@@ -54,7 +54,7 @@ describe('AppShell – showInspectPanel', () => {
 
   it('should show rock age', () => {
     shell.showInspectPanel(makeFullInfo());
-    expect(root.textContent).toContain('250.0 Ma');
+    expect(root.textContent).toContain('250.0 million years');
   });
 
   it('should show plate ID', () => {

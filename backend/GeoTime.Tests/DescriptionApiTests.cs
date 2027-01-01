@@ -1,6 +1,8 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
+using GeoTime.Api.Llm;
 using GeoTime.Core;
 using GeoTime.Core.Services;
 using Microsoft.AspNetCore.Hosting;
@@ -115,6 +117,62 @@ public class DescriptionApiTests(WebApplicationFactory<GeoTime.Api.Program> fact
 
         var response = await _client.PostAsJsonAsync("/api/describe", new { cellIndex = -1 });
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    // ── POST /api/describe/stream with a failing provider ─────────────────────
+
+    [Theory]
+    [InlineData(0)] // fails before any token: the template takes over
+    [InlineData(2)] // fails mid-stream: ends with an error note
+    public async Task DescribeStream_ProviderFails_StillEndsCleanly(int tokensBeforeFailure)
+    {
+        using var failing = factory.WithWebHostBuilder(builder => builder.ConfigureServices(services =>
+        {
+            services.AddSingleton(_ => new SimulationOrchestrator(HistoryTimelineGridSize));
+            services.AddSingleton(sp =>
+            {
+                var settings = sp.GetRequiredService<LlmSettingsService>();
+                settings.SetActiveProvider("Failing");
+                return new LlmProviderFactory(settings, [new FailingProvider(tokensBeforeFailure)]);
+            });
+        }));
+        using var client = failing.CreateClient();
+        await client.PostAsJsonAsync("/api/planet/generate", new { seed = 42u });
+
+        var response = await client.PostAsJsonAsync("/api/describe/stream", new { cellIndex = 5 });
+        response.EnsureSuccessStatusCode();
+        var events = (await response.Content.ReadAsStringAsync())
+            .Split("\n\n", StringSplitOptions.RemoveEmptyEntries)
+            .Select(e => JsonSerializer.Deserialize<JsonElement>(e["data: ".Length..]))
+            .ToList();
+
+        Assert.True(events[^1].GetProperty("done").GetBoolean());
+        Assert.Equal(tokensBeforeFailure > 0, events[^1].TryGetProperty("error", out _));
+        var tokens = events.SkipLast(1).Select(e => e.GetProperty("token").GetString()).ToList();
+        if (tokensBeforeFailure > 0)
+            Assert.Equal(Enumerable.Repeat("partial", tokensBeforeFailure), tokens);
+        else
+            Assert.Contains(tokens, t => t!.Length > 20);
+    }
+
+    private sealed class FailingProvider(int tokensBeforeFailure) : ILlmProvider
+    {
+        public string Name => "Failing";
+        public bool IsAvailable => true;
+
+        public Task<LlmProviderStatus> GetStatusAsync(CancellationToken ct = default) =>
+            Task.FromResult(new LlmProviderStatus(true, "", false));
+
+        public Task<string> GenerateAsync(string systemPrompt, string userPrompt, CancellationToken ct = default) =>
+            throw new HttpRequestException("provider down");
+
+        public async IAsyncEnumerable<string> StreamAsync(string systemPrompt, string userPrompt,
+            [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            for (var i = 0; i < tokensBeforeFailure; i++) yield return "partial";
+            await Task.Yield();
+            throw new HttpRequestException("provider down");
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────

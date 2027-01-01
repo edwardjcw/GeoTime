@@ -2,7 +2,9 @@
 // Verifies each scalar overlay shows spatial color variation (not a flat wash)
 // and that event-layer types populate the dropdown after planet generation.
 
-import { test, expect, type Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
+import { apiBase } from './helpers/env';
+import { test, expect } from './helpers/fixtures';
 import {
   assertLayerHasSpatialVariation,
   measureGlobeScreenshotVariance,
@@ -75,7 +77,7 @@ test.describe('Layer overlay spatial variation', () => {
   test('biomass layer shows variation after simulation tick', async ({ page, request }) => {
     test.setTimeout(120_000);
 
-    await request.post('http://127.0.0.1:5000/api/simulation/advance', {
+    await request.post(`${apiBase}/api/simulation/advance`, {
       data: { deltaMa: 5 },
     });
 
@@ -101,7 +103,7 @@ test.describe('Event layer dropdown', () => {
   test('populates with all event types after planet generation', async ({ page, request }) => {
     await waitForPlanetReady(page);
 
-    const typesRes = await request.get('http://127.0.0.1:5000/api/state/eventlayermap/types');
+    const typesRes = await request.get(`${apiBase}/api/state/eventlayermap/types`);
     expect(typesRes.ok()).toBe(true);
     const apiTypes = (await typesRes.json()) as string[];
     expect(apiTypes.length).toBeGreaterThan(5);

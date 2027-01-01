@@ -41,7 +41,6 @@ public static class WeatherPatternService
         for (int row = 0; row < gs; row++)
         {
             double lat    = 90.0 - (double)row / (gs - 1) * 180.0;
-            double latRad = lat * Math.PI / 180.0;
             double absLat = Math.Abs(lat);
 
             // Latitude in the seasonally shifted circulation frame.
@@ -54,10 +53,13 @@ public static class WeatherPatternService
                 ? (nhWinterFactor + 1.0) / 2.0
                 : (1.0 - nhWinterFactor) / 2.0;
 
+            bool isOpenRing = true;
+            for (int col = 0; col < gs && isOpenRing; col++)
+                isOpenRing = state.HeightMap[row * gs + col] < 0;
+
             for (int col = 0; col < gs; col++)
             {
                 int    i   = row * gs + col;
-                double lon = (double)col / gs * 360.0 - 180.0;
                 double h   = state.HeightMap[i];
                 bool isOcean = h < 0;
 
@@ -98,32 +100,21 @@ public static class WeatherPatternService
                     double cu = u * 0.1;
                     double cv = v * 0.1;
 
-                    // Subtropical gyres centred ~25°N/S (clockwise NH, counter-clockwise SH).
+                    // Subtropical gyres centred ~25°N/S (clockwise NH, counter-clockwise SH): westward on the
+                    // equatorward side, eastward on the poleward side, and a slow equatorward drift in the
+                    // interior that the boundary currents added below return poleward.
                     if (absLat is > 10 and < 45)
                     {
                         double signLat     = lat >= 0 ? 1.0 : -1.0;
                         double gyreCenter  = signLat * 25.0;
                         double gyreStr     = 0.3 * Math.Exp(-Math.Pow((lat - gyreCenter) / 15.0, 2));
-                        cu += -gyreStr * signLat * Math.Sin(latRad);
-                        cv +=  gyreStr * 0.5 * Math.Cos((lat - gyreCenter) * Math.PI / 30.0);
+                        cu -= gyreStr * Math.Sin((absLat - 25.0) * Math.PI / 40.0);
+                        cv -= signLat * gyreStr * 0.5 * Math.Cos((lat - gyreCenter) * Math.PI / 40.0);
                     }
 
-                    // Gulf Stream / North Atlantic thermohaline: 30-55°N, 80-20°W.
-                    if (lat is > 30 and < 55 && lon is > -80 and < -20)
-                    {
-                        double gsStr = 1.5
-                            * Math.Exp(-Math.Pow((lon + 50.0) / 30.0, 2))   // centred at ~50°W
-                            * Math.Exp(-Math.Pow((lat - 40.0) / 10.0, 2));  // centred at ~40°N
-                        cu += -gsStr;           // flows eastward
-                        cv +=  gsStr * 0.3;     // slight poleward component
-                    }
-
-                    // Antarctic Circumpolar Current (lat < −50°).
-                    if (lat < -50)
-                    {
-                        double accStr = 1.0 + 0.5 * Math.Exp(-Math.Pow((lat + 60.0) / 10.0, 2));
-                        cu += -accStr;          // strong eastward flow
-                    }
+                    // Circumpolar current: only where no land interrupts the latitude circle.
+                    if (isOpenRing && absLat is > 40 and < 75)
+                        cu -= 1.5 * Math.Exp(-Math.Pow((absLat - 58.0) / 8.0, 2)); // eastward
 
                     oceanCurrentU[i] = (float)cu;
                     oceanCurrentV[i] = (float)cv;
@@ -176,12 +167,12 @@ public static class WeatherPatternService
                 }
 
                 // 4 – Orographic front: steep terrain gradient on high ground.
-                if (h > 1500 && row > 0 && row < gs - 1 && col > 0 && col < gs - 1)
+                if (h > 1500 && row > 0 && row < gs - 1)
                 {
                     float hN   = state.HeightMap[(row - 1) * gs + col];
                     float hS   = state.HeightMap[(row + 1) * gs + col];
-                    float hW   = state.HeightMap[row * gs + (col - 1)];
-                    float hE   = state.HeightMap[row * gs + (col + 1)];
+                    float hW   = state.HeightMap[row * gs + (col - 1 + gs) % gs];
+                    float hE   = state.HeightMap[row * gs + (col + 1) % gs];
                     double grad = Math.Sqrt(Math.Pow(hE - hW, 2) + Math.Pow(hS - hN, 2)) / 2000.0;
                     if (grad > 0.3)
                     {
@@ -194,6 +185,9 @@ public static class WeatherPatternService
                 frontType[i]      = (int)bestType;
             }
         }
+
+        // Warm western-boundary currents along this planet's own east coasts.
+        OceanCurrents.AddBoundaryCurrents(state.HeightMap, gs, oceanCurrentU, oceanCurrentV);
 
         // ── Lake effect snow ──────────────────────────────────────────────────────
         // Land cells adjacent to ocean at 35-55° latitude during local winter.
@@ -210,15 +204,15 @@ public static class WeatherPatternService
             bool inWinter = (lat > 0 && nhWinter) || (lat < 0 && shWinter);
             if (!inWinter) continue;
 
-            for (int col = 1; col < gs - 1; col++)
+            for (int col = 0; col < gs; col++)
             {
                 int i = row * gs + col;
                 if (state.HeightMap[i] <= 0) continue;   // must be land
 
                 bool adjOcean = state.HeightMap[(row - 1) * gs + col]     < 0
                              || state.HeightMap[(row + 1) * gs + col]     < 0
-                             || state.HeightMap[row * gs + (col - 1)]     < 0
-                             || state.HeightMap[row * gs + (col + 1)]     < 0;
+                             || state.HeightMap[row * gs + (col - 1 + gs) % gs] < 0
+                             || state.HeightMap[row * gs + (col + 1) % gs] < 0;
                 if (!adjOcean) continue;
 
                 // Colder land = stronger lake-effect snow potential.
@@ -235,7 +229,7 @@ public static class WeatherPatternService
 
         // ── Cyclone positions ─────────────────────────────────────────────────────
         AppendTropicalCyclones(cyclones, month, state, gs);
-        AppendExtratropicalCyclones(cyclones, month);
+        AppendExtratropicalCyclones(cyclones, month, state, gs);
 
         return new WeatherPatternResult
         {
@@ -251,14 +245,14 @@ public static class WeatherPatternService
         };
     }
 
-    // Stride-sample the grid for warm tropical ocean cells in active season.
+    // stride-sample the grid for warm tropical ocean cells in active season.
     private static void AppendTropicalCyclones(
         List<CyclonePosition> cyclones, int month, SimulationState state, int gs)
     {
-        const int Stride  = 16;
+        int stride = Math.Max(1, gs / 32); // same sample spacing in degrees on every grid
         const double SstThreshold = 26.0;
 
-        for (int row = Stride; row < gs - Stride; row += Stride)
+        for (int row = stride; row < gs - stride; row += stride)
         {
             double lat    = 90.0 - (double)row / (gs - 1) * 180.0;
             double absLat = Math.Abs(lat);
@@ -269,7 +263,7 @@ public static class WeatherPatternService
                                   : month is >= 11 or <= 4;
             if (!inSeason) continue;
 
-            for (int col = Stride; col < gs - Stride; col += Stride)
+            for (int col = stride / 2; col < gs; col += stride)
             {
                 int i = row * gs + col;
                 if (state.HeightMap[i] >= 0) continue;         // ocean only
@@ -283,26 +277,39 @@ public static class WeatherPatternService
         }
     }
 
-    // Climatological extratropical storm-track positions for each hemisphere.
-    private static void AppendExtratropicalCyclones(List<CyclonePosition> cyclones, int month)
+    // Extratropical storm tracks: winter depressions over the widest sea stretches near 53 degrees.
+    private static void AppendExtratropicalCyclones(List<CyclonePosition> cyclones, int month, SimulationState state, int gs)
     {
-        double nhWinter = Math.Max(0.0,  Math.Cos(2.0 * Math.PI * (month - 1) / 12.0));
-        double shWinter = Math.Max(0.0, -Math.Cos(2.0 * Math.PI * (month - 1) / 12.0));
+        const double TrackLat = 53.0;
+        const double MinStretchDeg = 25.0;
+        const int MaxPerHemisphere = 3;
+        double northWinter = Math.Cos(2.0 * Math.PI * (month - 1) / 12.0);
 
-        // Northern Hemisphere storm tracks (N Atlantic and N Pacific).
-        if (nhWinter > 0.2)
+        foreach (int hemisphere in new[] { 1, -1 })
         {
-            cyclones.Add(new CyclonePosition { Lat =  55, Lon =  -30, Intensity = nhWinter,        Type = 2 });
-            cyclones.Add(new CyclonePosition { Lat =  50, Lon = -160, Intensity = nhWinter * 0.85, Type = 2 });
-            cyclones.Add(new CyclonePosition { Lat =  58, Lon =   10, Intensity = nhWinter * 0.65, Type = 2 });
-        }
+            double winter = northWinter * hemisphere;
+            if (winter <= 0.2) continue;
 
-        // Southern Hemisphere circumpolar storm tracks.
-        if (shWinter > 0.2)
-        {
-            cyclones.Add(new CyclonePosition { Lat = -57, Lon =  -60, Intensity = shWinter,        Type = 2 });
-            cyclones.Add(new CyclonePosition { Lat = -55, Lon =   40, Intensity = shWinter * 0.90, Type = 2 });
-            cyclones.Add(new CyclonePosition { Lat = -58, Lon =  140, Intensity = shWinter * 0.85, Type = 2 });
+            double lat = TrackLat * hemisphere;
+            int row = Math.Clamp((int)((90.0 - lat) / 180.0 * gs), 0, gs - 1);
+            var stretches = OceanCurrents.SeaStretches(state.HeightMap, gs, row);
+
+            // An unbroken ring of sea carries several storms spaced around it.
+            if (stretches.Count == 1 && stretches[0].width == gs)
+                stretches = [(0, gs / 3), (gs / 3, gs / 3), (2 * gs / 3, gs / 3)];
+
+            int rank = 0;
+            foreach (var (start, width) in stretches.Take(MaxPerHemisphere))
+            {
+                if (width * 360.0 / gs < MinStretchDeg) break;
+                // Storms mature past the middle of the basin, downwind of where they form.
+                int col = (start + width * 3 / 5) % gs;
+                cyclones.Add(new CyclonePosition
+                {
+                    Lat = lat, Lon = (double)col / gs * 360.0 - 180.0,
+                    Intensity = winter * (1.0 - 0.15 * rank++), Type = 2,
+                });
+            }
         }
     }
 }

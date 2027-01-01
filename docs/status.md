@@ -1,6 +1,54 @@
 # GeoTime — docs/status.md
 
-## Current Audit Remediation Baseline (2026-07-04)
+## App Review Fixes (2026-12-31)
+
+All findings in [`app-review-2026-12-30.md`](app-review-2026-12-30.md) are addressed on `feature/plate-landmass-realism`, except the items under "Not verified" and "Left as is". This section is the current baseline; where it disagrees with an older section below, this one is right.
+
+### Proof
+
+| Gate | Result |
+|------|--------|
+| Backend tests, `GEOTIME_COMPUTE=cpu` | 570/570 |
+| Backend tests, `GEOTIME_COMPUTE=auto` (RTX 2070) | 570/570 |
+| `npm run typecheck`, `npm run build` | pass |
+| `npm run test` | 502/502 |
+| Playwright, four shards | 116/116 |
+| `npm audit`, `dotnet list package --vulnerable` | none found |
+
+512 grid, idle machine, CPU: about 150 ms per 1 Ma tick, 36 ms per 0.024 Ma tick, 0.5 s to generate, 0.1-0.2 s to save, 0.3-0.4 s to load. The GPU gives the same tick time (155 ms).
+
+### Changed behaviour
+
+- **Tectonics** (`TectonicEngine`, `PlateAdvector`): plates accumulate rotation and move whole cells, so they move at any rate. Crust type is judged per cell. Overlap conserves crust, collisions brake plates and merge them after 40 Ma, and supercontinents break up. Plate rates are 0.2-1.2 degrees/Ma.
+- **Heights**: the isostatic datum is -5000 m (was -4500 m), shared by the engine and the generator, so ordinary continents stay below the 1500 m mountain threshold.
+- **Climate**: the 128 grid climate persists between ticks. Surface, atmosphere and vegetation run in turn, so a seed always gives the same history.
+- **Atmosphere**: O2 starts at trace level and CO2/O2 budgets do not depend on grid size.
+- **Snapshots**: format `GTS2` holds all engine state; a restored run continues identically. Snapshots live in memory only.
+- **Event log**: `GLACIATION_ADVANCE` is logged for growing glaciers; `ICE_AGE_ONSET` is now only the climate threshold.
+- **API**: requests must be addressed to this machine (`AllowedHosts`) and come from a local page (`GeoTime:AllowedOrigins`). One advance moves at most 100 Ma. Saved LLM keys are encrypted on Windows.
+- **Rock age**: `RockAgeMap` holds deposition times in Ma; `CellInspection.RockAge` is an age in million years.
+
+### Superseded phases
+
+- **S3, S5, S7** (GPU boundary, collision and dynamics kernels) and the GPU climate temperature and wind kernels are removed: copying maps to the GPU cost more than the arithmetic. Isostasy runs on the CPU too. GPU heat diffusion and ice thickness remain.
+- **BF-1**: the seam is synchronised at generation only. Two tests now check that the seam is no rougher than any other meridian.
+
+### Unreal impact
+
+`heightmap-raw` and terrain tiles are float32 metres, and the client now reads them as such.
+
+### Not verified
+
+- The Unreal changes have not been compiled.
+- A real Ollama install and model download have not been run; the tests use a fake process runner.
+- The three-job CI workflow has not run on GitHub.
+
+### Left as is
+
+- `src/geo`, `src/proc` and `src/kernel` are TypeScript copies of engines that the app does not run, and many Vitest files test only those.
+- Land settles at 20-25% of the surface in 64-grid histories (Earth: 29%).
+
+## Audit Remediation Baseline (2026-07-04)
 
 GeoTime is currently in a backend-first, reliable/testable state after the audit remediation run. The canonical status tracker is this file; root `status.md` is now a navigation note for legacy context.
 

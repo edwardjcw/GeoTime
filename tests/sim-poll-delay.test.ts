@@ -1,17 +1,36 @@
-// P0-2: Unit tests for adaptive sim poll delay (mirrors src/main.ts constants).
+// Unit tests for the sim loop timing helpers: adaptive poll delay and step size.
 
 import { describe, it, expect } from 'vitest';
+import {
+  SIM_DEFAULT_POLL_MS,
+  SIM_MAX_DELTA_MA,
+  SIM_MAX_STEP_WALL_MS,
+  SIM_MIN_POLL_MS,
+  computeAdvanceDeltaMa,
+  computeSimPollDelayMs,
+} from '../src/sim-loop';
 
-const SIM_MIN_POLL_MS = 200;
-const SIM_POLL_FACTOR = 1.05;
-const SIM_DEFAULT_POLL_MS = 500;
+describe('computeAdvanceDeltaMa', () => {
+  it('covers the wall time since the last dispatch at the current rate', () => {
+    expect(computeAdvanceDeltaMa(1500, 1000, 0.01)).toBeCloseTo(0.005);
+  });
 
-function computeSimPollDelayMs(lastTotalMs: number | null | undefined): number {
-  if (lastTotalMs == null || lastTotalMs <= 0 || !Number.isFinite(lastTotalMs)) {
-    return SIM_DEFAULT_POLL_MS;
-  }
-  return Math.max(SIM_MIN_POLL_MS, Math.round(lastTotalMs * SIM_POLL_FACTOR));
-}
+  it('caps the step after a slow tick, a throttled tab or a laptop sleep', () => {
+    const cap = (SIM_MAX_STEP_WALL_MS / 1000) * 0.01;
+    expect(computeAdvanceDeltaMa(18_000, 0, 0.01)).toBeCloseTo(cap);
+    expect(computeAdvanceDeltaMa(8 * 3_600_000, 0, 0.01)).toBeCloseTo(cap);
+  });
+
+  it('never asks for more than the backend accepts', () => {
+    expect(computeAdvanceDeltaMa(5000, 0, 100)).toBe(SIM_MAX_DELTA_MA);
+  });
+
+  it('returns 0 when there is nothing to simulate', () => {
+    expect(computeAdvanceDeltaMa(1000, 1000, 1)).toBe(0);
+    expect(computeAdvanceDeltaMa(1000, 2000, 1)).toBe(0);
+    expect(computeAdvanceDeltaMa(2000, 1000, Number.NaN)).toBe(0);
+  });
+});
 
 describe('P0-2 — adaptive sim poll delay', () => {
   it('uses default delay when no stats are available', () => {

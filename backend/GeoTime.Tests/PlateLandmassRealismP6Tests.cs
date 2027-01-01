@@ -19,7 +19,7 @@ public class PlateLandmassRealismP6Tests
             var col = i % gs;
             state.PlateMap[i] = (ushort)(col < midCol ? 0 : 1);
             state.HeightMap[i] = -3000f;
-            state.RockAgeMap[i] = 500f;
+            state.RockAgeMap[i] = -500f;
             state.CrustThicknessMap[i] = 7f;
             state.RockTypeMap[i] = (byte)RockType.IGN_BASALT;
         }
@@ -32,7 +32,7 @@ public class PlateLandmassRealismP6Tests
             state.HeightMap[i] = 800f;
             state.CrustThicknessMap[i] = 35f;
             state.RockTypeMap[i] = (byte)RockType.IGN_GRANITE;
-            state.RockAgeMap[i] = col < midCol - 4 ? 3000f : 1200f;
+            state.RockAgeMap[i] = col < midCol - 4 ? -3000f : -1200f;
         }
 
         // Elevated collision belt on the plate boundary (both sides).
@@ -42,8 +42,8 @@ public class PlateLandmassRealismP6Tests
             var right = row * gs + midCol;
             state.HeightMap[left] = 1200f;
             state.HeightMap[right] = 1100f;
-            state.RockAgeMap[left] = 1800f;
-            state.RockAgeMap[right] = 1800f;
+            state.RockAgeMap[left] = -1800f;
+            state.RockAgeMap[right] = -1800f;
         }
 
         var plates = new List<PlateInfo>
@@ -100,7 +100,7 @@ public class PlateLandmassRealismP6Tests
         // clear craton candidates by lowering age in deep interior.
         for (var row = 4; row < state.GridSize - 4; row++)
         for (var col = 0; col < midCol - 4; col++)
-            state.RockAgeMap[row * state.GridSize + col] = 800f;
+            state.RockAgeMap[row * state.GridSize + col] = -800f;
 
         var registry = Detect(state, plates);
         var interiorCell = 10 * state.GridSize + 4;
@@ -155,7 +155,7 @@ public class PlateLandmassRealismP6Tests
 
         for (var step = 0; step < 20 && landCell >= 0; step++)
         {
-            orchestrator.State.RockAgeMap[landCell] = 3200f;
+            orchestrator.State.RockAgeMap[landCell] = -3200f;
             orchestrator.AdvanceSimulation(1.0);
             var registry = orchestrator.GetFeatureRegistry();
             if (registry.Features.Values.Any(f => f.Type == FeatureType.Craton && f.CellIndices.Contains(landCell)))

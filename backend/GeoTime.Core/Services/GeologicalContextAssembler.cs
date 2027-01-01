@@ -1,4 +1,5 @@
 using GeoTime.Core.Engines;
+using GeoTime.Core.Kernel;
 using GeoTime.Core.Models;
 
 namespace GeoTime.Core.Services;
@@ -16,6 +17,12 @@ public sealed class GeologicalContextAssembler
 {
     private const float RainShadowLegacyIntensityThreshold = 0.1f;
     private const float RainShadowPrecipDeltaThresholdMm = 500f;
+
+    /// <summary>
+    /// Converts plate speed from deg/Ma (the unit of <see cref="AngularVelocity.Rate"/> and
+    /// <see cref="BoundaryCell.RelativeSpeed"/>) to cm/yr: 1 deg of arc is 111.2 km, and 1 km/Ma is 0.1 cm/yr.
+    /// </summary>
+    public const double CmPerYearPerDegPerMa = Math.PI / 180 * CrossSectionEngine.EARTH_RADIUS_KM * 0.1;
 
     private readonly SimulationOrchestrator _orchestrator;
 
@@ -60,11 +67,12 @@ public sealed class GeologicalContextAssembler
         float lon = (float)((cellCol + 0.5) * 360.0 / gs - 180.0);
 
         long currentTick = (long)_orchestrator.Clock.T;
-        string simAgeDesc = FormatSimAge(_orchestrator.Clock.T);
+        string simAgeDesc = FormatAge(_orchestrator.Clock.T - SimClock.INITIAL_TIME);
 
         // Step 2 — Find all features containing cellIndex; sort by scale.
         var registry = _orchestrator.GetFeatureRegistry();
         var containingFeatures = registry.Features.Values
+            .Where(IsPresent)
             .Where(f => f.CellIndices.Contains(cellIndex))
             .OrderBy(f => FeatureScalePriority(f.Type))
             .ToList();
@@ -77,12 +85,13 @@ public sealed class GeologicalContextAssembler
         var currentPlate = plates.FirstOrDefault(p => p.Id == cell.PlateId) ?? new PlateInfo { Id = cell.PlateId };
 
         var (collidingPlate, subductingPlate, convergenceRate) =
-            FindConvergingPlates(cellIndex, lat, lon, cell.PlateId, currentPlate, plates, state, gs);
+            FindConvergingPlates(cellIndex, lat, lon, cell.PlateId, currentPlate, plates, state, gs,
+                _orchestrator.PlanetConfig.GetPlateMobilityFactor(_orchestrator.Clock.T));
 
         // Step 4 — Hydrological context.
         var (riverName, riverLengthKm, catchmentAreaKm2, riverOutletOcean,
              watershedName, isEndorheic, drainageGradient) =
-            AssembleHydroContext(cellIndex, cell, containingFeatures, registry);
+            AssembleHydroContext(cellIndex, cell, containingFeatures, registry, state);
 
         // Step 5 — Orographic context.
         var (isInMountain, rangeName, rangeMaxElevationM, isWindward,
@@ -123,6 +132,7 @@ public sealed class GeologicalContextAssembler
             CurrentTick          = currentTick,
             SimAgeDescription    = simAgeDesc,
             Cell                 = cell,
+            RockAgeMyr           = (float)Math.Max(0, _orchestrator.Clock.T - state.RockAgeMap[cellIndex]),
             Column               = column,
             ContainingFeatures   = containingFeatures,
             PrimaryLandFeature   = primaryLand,
@@ -171,7 +181,7 @@ public sealed class GeologicalContextAssembler
             int cellIndex, float lat, float lon, int cellPlateId,
             PlateInfo currentPlate,
             IReadOnlyList<PlateInfo> plates,
-            SimulationState state, int gs)
+            SimulationState state, int gs, double plateMobility)
     {
         if (plates.Count == 0) return (null, null, 0f);
 
@@ -181,10 +191,12 @@ public sealed class GeologicalContextAssembler
         PlateInfo? collidingPlate  = null;
         PlateInfo? subductingPlate = null;
         float      convergenceRate = 0f;
+        float      nearestKm       = 500f; // only boundaries this close count
 
         foreach (var b in boundaries)
         {
             if (b.Type != BoundaryType.CONVERGENT) continue;
+            if (b.Plate1 != cellPlateId && b.Plate2 != cellPlateId) continue;
 
             int bRow = b.CellIndex / gs;
             int bCol = b.CellIndex % gs;
@@ -192,28 +204,20 @@ public sealed class GeologicalContextAssembler
             double bLon = (bCol + 0.5) * 360.0 / gs - 180.0;
             float dKm = (float)(CrossSectionEngine.CentralAngle(lat, lon, bLat, bLon)
                                 * CrossSectionEngine.EARTH_RADIUS_KM);
-            if (dKm > 500f) continue;
+            if (dKm > nearestKm) continue;
 
             // Identify the plate on the other side of this boundary.
             int otherPlateId = b.Plate1 == cellPlateId ? b.Plate2 : b.Plate1;
             if (otherPlateId < 0 || otherPlateId >= plates.Count) continue;
             var otherPlate = plates[otherPlateId];
 
+            nearestKm = dKm;
+
             // An oceanic plate subducting beneath a continental plate.
-            if (otherPlate.IsOceanic && !currentPlate.IsOceanic && subductingPlate == null)
-            {
-                subductingPlate = otherPlate;
-            }
-            else if (collidingPlate == null)
-            {
-                collidingPlate = otherPlate;
-            }
-
-            // Convergence rate: convert angular-velocity units (rad/yr) to cm/yr.
-            if (convergenceRate == 0f)
-                convergenceRate = (float)(b.RelativeSpeed * CrossSectionEngine.EARTH_RADIUS_KM * 1e5);
-
-            if (subductingPlate != null && collidingPlate != null) break;
+            var isSubducting = otherPlate.IsOceanic && !currentPlate.IsOceanic;
+            subductingPlate = isSubducting ? otherPlate : null;
+            collidingPlate  = isSubducting ? null : otherPlate;
+            convergenceRate = (float)(b.RelativeSpeed * plateMobility * CmPerYearPerDegPerMa);
         }
 
         return (collidingPlate, subductingPlate, convergenceRate);
@@ -229,7 +233,8 @@ public sealed class GeologicalContextAssembler
         AssembleHydroContext(
             int cellIndex, CellInspection cell,
             List<DetectedFeature> containingFeatures,
-            FeatureRegistry registry)
+            FeatureRegistry registry,
+            SimulationState state)
     {
         string? riverName      = cell.RiverName;
         float?  riverLengthKm  = null;
@@ -248,42 +253,33 @@ public sealed class GeologicalContextAssembler
             if (riverFeature.Metrics.TryGetValue("gradient", out float grad))
                 drainageGradient = grad;
 
-            // Use area from the river feature itself as a catchment proxy.
-            catchmentAreaKm2 = riverFeature.Current.AreaKm2 > 0f
-                ? riverFeature.Current.AreaKm2
-                : null;
+            if (riverFeature.Metrics.TryGetValue("catchment_km2", out float catchment) && catchment > 0f)
+                catchmentAreaKm2 = catchment;
         }
 
-        // Watershed info from the cell's recorded watershed feature.
-        var watershedId = cell.WatershedFeatureId;
-        if (watershedId != null && registry.Features.TryGetValue(watershedId, out var wsFeature))
-        {
-            watershedName = wsFeature.Current.Name;
-            isEndorheic   = wsFeature.Type is FeatureType.Lake or FeatureType.InlandSea;
-            if (wsFeature.Type is FeatureType.Ocean or FeatureType.Sea)
-                riverOutletOcean = wsFeature.Current.Name;
-        }
-        else if (riverFeature != null)
-        {
-            // Fall back: check features containing the river cell list for an outlet ocean.
-            var outletOcean = registry.Features.Values
-                .FirstOrDefault(f => f.Type is FeatureType.Ocean or FeatureType.Sea
-                                     && riverFeature.CellIndices.Any(ci => f.CellIndices.Contains(ci)));
-            if (outletOcean != null)
-            {
-                riverOutletOcean = outletOcean.Current.Name;
-                watershedName    ??= outletOcean.Current.Name;
-            }
+        // Follow the water downhill to the first lake or sea it reaches.
+        var path = HydroDetectorService.TraceDownhill(state.HeightMap, state.GridSize, cellIndex);
+        var stepOfCell = new Dictionary<int, int>(path.Count);
+        for (var k = 0; k < path.Count; k++) stepOfCell[path[k]] = k;
 
-            var endorheicSink = registry.Features.Values
-                .FirstOrDefault(f => f.Type is FeatureType.Lake or FeatureType.InlandSea
-                                     && riverFeature.CellIndices.Any(ci => f.CellIndices.Contains(ci)));
-            if (endorheicSink != null)
-            {
-                isEndorheic   = true;
-                watershedName ??= endorheicSink.Current.Name;
-            }
+        DetectedFeature? waterBody = null;
+        var firstStep = int.MaxValue;
+        foreach (var f in registry.Features.Values)
+        {
+            if (!IsPresent(f) || f.Type is not (FeatureType.Lake or FeatureType.InlandSea
+                                                or FeatureType.Ocean or FeatureType.Sea)) continue;
+            foreach (var ci in f.CellIndices)
+                if (stepOfCell.TryGetValue(ci, out var step) && step < firstStep)
+                    (waterBody, firstStep) = (f, step);
         }
+
+        watershedName = waterBody?.Current.Name;
+        if (waterBody?.Type is FeatureType.Ocean or FeatureType.Sea)
+            riverOutletOcean = waterBody.Current.Name;
+        else if (waterBody != null) // a lake that overflows still drains onward
+            isEndorheic = waterBody.Metrics.GetValueOrDefault("is_saline", 1f) > 0f;
+        else // ends in a hollow too small to hold a named lake
+            isEndorheic = state.HeightMap[path[^1]] >= 0f;
 
         return (riverName, riverLengthKm, catchmentAreaKm2, riverOutletOcean,
                 watershedName, isEndorheic, drainageGradient);
@@ -359,7 +355,7 @@ public sealed class GeologicalContextAssembler
 
         foreach (var f in registry.Features.Values)
         {
-            if (f.Type != FeatureType.OceanCurrentSystem) continue;
+            if (f.Type != FeatureType.OceanCurrentSystem || !IsPresent(f)) continue;
             float dKm = (float)(CrossSectionEngine.CentralAngle(lat, lon,
                                     f.Current.CenterLat, f.Current.CenterLon)
                                 * CrossSectionEngine.EARTH_RADIUS_KM);
@@ -388,6 +384,7 @@ public sealed class GeologicalContextAssembler
         var result = new List<(DetectedFeature Feature, float DistanceKm)>();
         foreach (var f in registry.Features.Values)
         {
+            if (!IsPresent(f)) continue;
             if (f.CellIndices.Contains(cellIndex)) continue; // already in ContainingFeatures
             float dKm = (float)(CrossSectionEngine.CentralAngle(lat, lon,
                                     f.Current.CenterLat, f.Current.CenterLon)
@@ -401,6 +398,10 @@ public sealed class GeologicalContextAssembler
     // ─────────────────────────────────────────────────────────────────────────
     // Helpers
     // ─────────────────────────────────────────────────────────────────────────
+
+    /// <summary>False for features that have become extinct but are still in the registry.</summary>
+    private static bool IsPresent(DetectedFeature f)
+        => f.History.Count > 0 && f.Current.Status != FeatureStatus.Extinct;
 
     /// <summary>
     /// Returns a numeric priority for sorting features by spatial scale.
@@ -458,12 +459,11 @@ public sealed class GeologicalContextAssembler
         return "Boreal / Taiga";
     }
 
-    /// <summary>Format a simulation time in Ma as a human-readable age string.</summary>
-    private static string FormatSimAge(double timeMa)
+    /// <summary>Format a duration in million years as a human-readable string.</summary>
+    private static string FormatAge(double myr)
     {
-        var absT = Math.Abs(timeMa);
-        if (absT < 1) return "< 1 million years";
-        if (absT < 1000) return $"~{absT:F0} million years";
-        return $"~{absT / 1000:F1} billion years";
+        if (myr < 1) return "< 1 million years";
+        if (myr < 1000) return $"~{myr:F0} million years";
+        return $"~{myr / 1000:F1} billion years";
     }
 }

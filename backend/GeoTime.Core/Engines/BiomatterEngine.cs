@@ -58,14 +58,67 @@ public sealed class BiomatterEngine(
     /// <summary>Base marine productivity rate (kg C/m²/Myr).</summary>
     public const double BASE_MARINE_RATE = 0.5;
 
-    /// <summary>O₂ production rate per unit biomatter (fraction/Myr).</summary>
-    public const double O2_PRODUCTION_RATE = 1e-6;
-
-    /// <summary>CH₄ production rate from anaerobic microbes (fraction/Myr).</summary>
+    /// <summary>CH₄ production per Myr per unit of planet-mean anaerobic activity (fraction/Myr).</summary>
     public const double CH4_PRODUCTION_RATE = 2e-7;
 
-    /// <summary>CO₂ drawdown rate from biological pump (fraction/Myr per unit biomatter).</summary>
-    public const double CO2_DRAWDOWN_RATE = 5e-8;
+    // ── Oxygen budget ─────────────────────────────────────────────────────────
+    // dO₂/dt = burial source − reductant sink(t) − k·√O₂. All inputs are area means, so the
+    // result does not depend on the number of cells. While volcanic and mantle reductants
+    // outweigh the source, O₂ stays at trace level; as the planet cools they fade and O₂ rises.
+
+    /// <summary>O₂ released by organic burial at reference productivity (fraction/Myr).</summary>
+    public const double O2_SOURCE_RATE = 0.004;
+
+    /// <summary>Time (Ma) at which the reductant sink has faded to the reference O₂ source.</summary>
+    public const double REDUCTANT_CROSSOVER_MA = -2400;
+
+    /// <summary>E-folding time (Myr) of the reductant supply as the mantle cools.</summary>
+    public const double REDUCTANT_DECAY_MYR = 1000;
+
+    /// <summary>O₂ level reached at reference productivity once the reductants are gone.</summary>
+    public const double O2_EQUILIBRIUM = 0.23;
+
+    /// <summary>Hard upper bound on O₂; wildfires prevent higher levels.</summary>
+    public const double O2_MAX = 0.35;
+
+    /// <summary>Trace O₂ kept up by photochemistry on an anoxic planet.</summary>
+    public const double O2_TRACE = 1e-6;
+
+    /// <summary>Planet-mean cyanobacteria productivity (kg C/m²/Myr) that gives the reference source.</summary>
+    private const double CYANO_REFERENCE = 0.004;
+
+    /// <summary>Planet-mean plankton productivity that gives the full plankton bonus.</summary>
+    private const double PLANKTON_REFERENCE = 0.04;
+    private const double PLANKTON_SOURCE_SHARE = 0.2;
+
+    /// <summary>Open-ocean cyanobacteria relative to shallow microbial mats.</summary>
+    private const double PELAGIC_CYANO_SHARE = 0.05;
+
+    // ── Carbon budget ─────────────────────────────────────────────────────────
+    // dCO₂/dt = outgassing(t) − CO₂·(silicate weathering + biological pump). Removal scales with
+    // CO₂ and with temperature, which is the feedback that keeps the climate stable.
+    // Eruptions add their own CO₂ through the tectonic engine.
+
+    /// <summary>Background volcanic and metamorphic CO₂ outgassing today (fraction/Myr).</summary>
+    public const double CO2_OUTGASSING_RATE = 3e-5;
+
+    /// <summary>Early outgassing in excess of today's, as a multiple, fading over <see cref="OUTGASSING_DECAY_MYR"/>.</summary>
+    private const double EARLY_OUTGASSING_EXCESS = 3;
+    private const double OUTGASSING_DECAY_MYR = 1500;
+
+    /// <summary>Share of atmospheric CO₂ removed per Myr by weathering at the reference temperature.</summary>
+    private const double CO2_WEATHERING_RATE = 0.06;
+    private const double CO2_WEATHERING_REF_TEMP = 12;
+    private const double CO2_WEATHERING_TEMP_FACTOR = 0.05;
+
+    /// <summary>Extra share of CO₂ removed per Myr by plankton at reference productivity.</summary>
+    public const double CO2_DRAWDOWN_RATE = 0.02;
+
+    public const double CO2_MIN = 0.0001;
+    public const double CO2_MAX = 0.05;
+
+    /// <summary>Lifetime (Myr) of marine biomatter once production stops.</summary>
+    private const double MARINE_TURNOVER_MYR = 10;
 
     /// <summary>Organic carbon accumulation rate in anoxic basins (kg C/m²/Myr).</summary>
     public const double ORGANIC_CARBON_RATE = 0.02;
@@ -112,7 +165,8 @@ public sealed class BiomatterEngine(
     private AtmosphericComposition? _atmo;
     private StratigraphyStack? _strat;
     private double _accumulator;
-    private bool _oxygenationFired;
+    /// <summary>True while O₂ is above the oxygenation threshold, so only an upward crossing fires the event.</summary>
+    private bool _oxygenated;
 
     public bool Enabled { get; } = enabled;
 
@@ -124,7 +178,7 @@ public sealed class BiomatterEngine(
         _atmo = atmo;
         _strat = strat;
         _accumulator = 0;
-        _oxygenationFired = false;
+        _oxygenated = atmo.O2 >= OXYGENATION_THRESHOLD;
     }
 
     // ── Main tick ─────────────────────────────────────────────────────────────
@@ -134,12 +188,31 @@ public sealed class BiomatterEngine(
         if (!Enabled || _state == null || _atmo == null || deltaMa <= 0) return null;
         _accumulator += deltaMa;
         BiomatterTickResult? last = null;
-        while (_accumulator >= minTick)
+        while (_accumulator >= minTick - SurfaceEngine.TickEpsilon)
         {
-            _accumulator -= minTick;
+            _accumulator = Math.Max(0, _accumulator - minTick);
             last = Process(timeMa - _accumulator, minTick);
         }
         return last;
+    }
+
+    /// <summary>Cross-tick state: [accumulator, oxygenated, RNG (8)].</summary>
+    public double[] CaptureTickState()
+    {
+        var s = new double[2 + Xoshiro256ss.StateDoubles];
+        s[0] = _accumulator;
+        s[1] = _oxygenated ? 1 : 0;
+        _rng.CopyStateTo(s.AsSpan(2));
+        return s;
+    }
+
+    /// <summary>Restore <see cref="CaptureTickState"/> output; missing trailing values are left alone.</summary>
+    public void RestoreTickState(double[]? s)
+    {
+        if (s == null) return;
+        if (s.Length > 0) _accumulator = s[0];
+        if (s.Length > 1) _oxygenated = s[1] != 0;
+        if (s.Length > 2) _rng.RestoreStateFrom(s.AsSpan(2));
     }
 
     // ── Static productivity helpers (public for unit testing) ─────────────────
@@ -218,10 +291,11 @@ public sealed class BiomatterEngine(
         var oilShaleLayers = 0;
         var biogenicLayers = 0;
 
-        double o2Production = 0;
-        double ch4Production = 0;
-        double co2Drawdown = 0;
+        // Area-weighted sums, turned into planet means below.
+        double cyanoSum = 0, planktonSum = 0, anaerobicSum = 0, tempSum = 0, biomatterSum = 0;
+        double weightSum = 0;
 
+        double weight = 0;
         for (var i = 0; i < cc; i++)
         {
             double h = sv.HeightMap[i];
@@ -229,12 +303,9 @@ public sealed class BiomatterEngine(
             double biomatter = sv.BiomatterMap[i];
             double orgCarbon = sv.OrganicCarbonMap[i];
 
-            // Fast path: skip cells that have not changed and have no existing biomatter.
-            if (!sv.DirtyMask[i] && biomatter < 1e-4f && orgCarbon < 1e-4f)
-            {
-                // No biomatter to accumulate, nothing to compute.
-                continue;
-            }
+            if (i % gridSize == 0) weight = GridGeometry.RowWeight(i / gridSize, gridSize);
+            weightSum += weight;
+            tempSum += weight * temp;
 
             var isOcean = h < 0;
             var isShallow = isOcean && -h <= 200;
@@ -248,20 +319,18 @@ public sealed class BiomatterEngine(
 
                 var totalP = marineP + cyanoP;
                 biomatter = Math.Min(MAX_MARINE_BIOMATTER,
-                    biomatter + totalP * deltaMa);
+                    (biomatter + totalP * deltaMa) / (1 + deltaMa / MARINE_TURNOVER_MYR));
 
                 if (marineP > 0) marineCells++;
                 if (cyanoP > 0) cyanoCells++;
 
-                // O₂ from cyanobacteria + phytoplankton
-                o2Production += (cyanoP + marineP * 0.5) * deltaMa;
+                // O₂ sources: microbial mats plus a sparse open-ocean population
+                cyanoSum += weight * (isShallow ? cyanoP : PELAGIC_CYANO_SHARE * CyanobacteriaProductivity(temp, -1));
+                planktonSum += weight * marineP;
 
                 // CH₄ from anaerobic microbes in deep anoxic ocean
                 if (!isShallow && biomatter > 0.1)
-                    ch4Production += biomatter * 0.1 * deltaMa;
-
-                // CO₂ drawdown (biological pump)
-                co2Drawdown += marineP * deltaMa;
+                    anaerobicSum += weight * biomatter * 0.1;
 
                 // ── Organic carbon burial (anoxic basins) ─────────────────
                 if (!isShallow && biomatter > 0.5)
@@ -275,7 +344,7 @@ public sealed class BiomatterEngine(
                 {
                     reefCells++;
                     var heightBump = reef * REEF_GROWTH_RATE * deltaMa;
-                    sv.HeightMap[i] = (float)Math.Min(-1, h + heightBump);
+                    sv.HeightMap[i] = (float)Math.Max(h, Math.Min(-1, h + heightBump));
                 }
 
                 // ── Biogenic sedimentation ────────────────────────────────
@@ -306,6 +375,7 @@ public sealed class BiomatterEngine(
             sv.OrganicCarbonMap[i] = (float)Math.Max(0, orgCarbon);
             totalBiomatter += sv.BiomatterMap[i];
             totalOrgCarbon += sv.OrganicCarbonMap[i];
+            biomatterSum += weight * sv.BiomatterMap[i];
         }
 
         // ── Petroleum source-rock conversion ──────────────────────────────────
@@ -313,34 +383,29 @@ public sealed class BiomatterEngine(
             oilShaleLayers = ProcessPetroleumConversion(timeMa, cc);
 
         // ── Atmosphere feedback ───────────────────────────────────────────────
-        UpdateAtmosphere(atmo, o2Production, ch4Production, co2Drawdown, deltaMa);
+        atmo.O2 = StepOxygen(atmo.O2, timeMa, deltaMa, cyanoSum / weightSum, planktonSum / weightSum);
+        atmo.CO2 = StepCarbonDioxide(atmo.CO2, timeMa, deltaMa, tempSum / weightSum, planktonSum / weightSum);
+        atmo.CH4 = StepMethane(atmo.CH4, atmo.O2, deltaMa, anaerobicSum / weightSum);
 
         // ── Events ────────────────────────────────────────────────────────────
-        var meanProductivity = cc > 0 ? totalBiomatter / cc : 0;
+        var meanProductivity = biomatterSum / weightSum;
         bus.Emit("BIOMATTER_UPDATE", new { totalBiomatter, meanProductivity });
 
-        if (_oxygenationFired || !(atmo.O2 >= OXYGENATION_THRESHOLD))
-            return new BiomatterTickResult
-            {
-                TotalBiomatter = totalBiomatter,
-                TotalOrganicCarbon = totalOrgCarbon,
-                MarineCells = marineCells,
-                ReefCells = reefCells,
-                CyanobacteriaCells = cyanoCells,
-                FungiCells = fungiCells,
-                OilShaleLayers = oilShaleLayers,
-                BiogenicLayers = biogenicLayers,
-                AtmosphericO2 = atmo.O2,
-                AtmosphericCH4 = atmo.CH4,
-            };
-        
-        _oxygenationFired = true;
-        bus.Emit("OXYGENATION_EVENT", new { o2Level = atmo.O2 });
-        log.Record(new GeoLogEntry
+        if (_oxygenated)
         {
-            TimeMa = timeMa, Type = "OXYGENATION_EVENT",
-            Description = $"Atmospheric O₂ reached {atmo.O2 * 100:F2}%"
-        });
+            // Re-arm only after a clear fall, so noise around the threshold cannot repeat the event.
+            _oxygenated = atmo.O2 >= OXYGENATION_THRESHOLD / 2;
+        }
+        else if (atmo.O2 >= OXYGENATION_THRESHOLD)
+        {
+            _oxygenated = true;
+            bus.Emit("OXYGENATION_EVENT", new { o2Level = atmo.O2 });
+            log.Record(new GeoLogEntry
+            {
+                TimeMa = timeMa, Type = "OXYGENATION_EVENT",
+                Description = $"Atmospheric O₂ reached {atmo.O2 * 100:F2}%"
+            });
+        }
 
         return new BiomatterTickResult
         {
@@ -371,7 +436,7 @@ public sealed class BiomatterEngine(
             var thickness = CHALK_DEPOSITION_RATE * marineP * deltaMa;
             if (thickness > 0.001)
             {
-                _strat!.PushLayer(cellIndex, new StratigraphicLayer
+                SedimentDeposition.Deposit(_strat!, cellIndex, new StratigraphicLayer
                 {
                     RockType = RockType.SED_CHALK,
                     AgeDeposited = timeMa,
@@ -388,7 +453,7 @@ public sealed class BiomatterEngine(
             var thickness = rate * marineP * deltaMa;
             if (thickness > 0.001)
             {
-                _strat!.PushLayer(cellIndex, new StratigraphicLayer
+                SedimentDeposition.Deposit(_strat!, cellIndex, new StratigraphicLayer
                 {
                     RockType = temp < 5 ? RockType.SED_DIATOMITE : RockType.SED_CHERT,
                     AgeDeposited = timeMa,
@@ -405,7 +470,7 @@ public sealed class BiomatterEngine(
             var thickness = REEF_LIMESTONE_RATE * reef * deltaMa;
             if (thickness > 0.001)
             {
-                _strat!.PushLayer(cellIndex, new StratigraphicLayer
+                SedimentDeposition.Deposit(_strat!, cellIndex, new StratigraphicLayer
                 {
                     RockType = RockType.SED_LIMESTONE,
                     AgeDeposited = timeMa,
@@ -424,7 +489,7 @@ public sealed class BiomatterEngine(
                 var thickness = STROMATOLITE_RATE * cyanoP * deltaMa;
                 if (thickness > 0.001)
                 {
-                    _strat!.PushLayer(cellIndex, new StratigraphicLayer
+                    SedimentDeposition.Deposit(_strat!, cellIndex, new StratigraphicLayer
                     {
                         RockType = RockType.SED_LIMESTONE,
                         AgeDeposited = timeMa,
@@ -442,7 +507,7 @@ public sealed class BiomatterEngine(
                 var thickness = PHOSPHORITE_RATE * marineP * deltaMa;
                 if (thickness > 0.001)
                 {
-                    _strat!.PushLayer(cellIndex, new StratigraphicLayer
+                    SedimentDeposition.Deposit(_strat!, cellIndex, new StratigraphicLayer
                     {
                         RockType = RockType.SED_PHOSPHORITE,
                         AgeDeposited = timeMa,
@@ -460,7 +525,7 @@ public sealed class BiomatterEngine(
         if (!(o2Level < OXYGENATION_THRESHOLD) || !(cyanoP > 0.02)) return deposited;
         var thickness1 = BIF_RATE * cyanoP * deltaMa;
         if (!(thickness1 > 0.001)) return deposited;
-        _strat!.PushLayer(cellIndex, new StratigraphicLayer
+        SedimentDeposition.Deposit(_strat!, cellIndex, new StratigraphicLayer
         {
             RockType = RockType.SED_IRONSTONE,
             AgeDeposited = timeMa,
@@ -483,8 +548,8 @@ public sealed class BiomatterEngine(
             double orgCarbon = _state!.OrganicCarbonMap[i];
             if (orgCarbon < 1.0) continue;
 
-            // Estimate burial depth from stratigraphy total thickness
-            var burialDepth = _strat!.GetTotalThickness(i);
+            // Burial depth is the sediment pile, not the crystalline crust below it
+            var burialDepth = _strat!.Access(i, 0, static (layers, _) => SedimentThickness(layers));
             if (burialDepth < OIL_WINDOW_MIN_DEPTH) continue;
 
             // Estimate temperature from burial depth (geothermal gradient ~25°C/km)
@@ -492,7 +557,7 @@ public sealed class BiomatterEngine(
             if (burialTemp is < OIL_WINDOW_MIN_TEMP or > OIL_WINDOW_MAX_TEMP) continue;
 
             // Convert organic carbon to oil shale
-            _strat.PushLayer(i, new StratigraphicLayer
+            SedimentDeposition.Deposit(_strat, i, new StratigraphicLayer
             {
                 RockType = RockType.SED_OIL_SHALE,
                 AgeDeposited = timeMa,
@@ -515,26 +580,56 @@ public sealed class BiomatterEngine(
         return conversions;
     }
 
+    /// <summary>Thickness (m) of the sediment above the first igneous or metamorphic layer.</summary>
+    private static double SedimentThickness(IReadOnlyList<StratigraphicLayer> layers)
+    {
+        double total = 0;
+        for (var k = layers.Count - 1; k >= 0; k--)
+        {
+            if (layers[k].RockType is < RockType.SED_SANDSTONE or > RockType.SED_OIL_SHALE) break;
+            total += layers[k].Thickness;
+        }
+        return total;
+    }
+
     // ── Atmosphere feedback ───────────────────────────────────────────────────
 
-    private static void UpdateAtmosphere(AtmosphericComposition atmo,
-        double o2Production, double ch4Production, double co2Drawdown, double deltaMa)
+    /// <summary>
+    /// Advance atmospheric O₂. Inputs are planet-mean productivities (kg C/m²/Myr).
+    /// Solved implicitly, so any step size is stable.
+    /// </summary>
+    public static double StepOxygen(double o2, double timeMa, double deltaMa, double cyanoMean, double planktonMean)
     {
-        // O₂ increase from cyanobacteria and phytoplankton
-        atmo.O2 = Math.Min(0.35, atmo.O2 + o2Production * O2_PRODUCTION_RATE);
+        // Nutrients limit burial, so extra productivity gives diminishing returns.
+        var activity = Math.Min(1, Math.Sqrt(Math.Max(0, cyanoMean) / CYANO_REFERENCE))
+                     + PLANKTON_SOURCE_SHARE * Math.Min(1, Math.Max(0, planktonMean) / PLANKTON_REFERENCE);
+        var source = O2_SOURCE_RATE * activity;
+        var reductants = O2_SOURCE_RATE * Math.Exp(-(timeMa - REDUCTANT_CROSSOVER_MA) / REDUCTANT_DECAY_MYR);
 
-        // CH₄ from anaerobic microbes
-        atmo.CH4 = Math.Max(0, atmo.CH4 + ch4Production * CH4_PRODUCTION_RATE);
+        // x + dt·k·√x = c, a quadratic in √x
+        var c = o2 + deltaMa * (source - reductants);
+        if (c <= 0) return O2_TRACE;
+        var b = deltaMa * O2_SOURCE_RATE / Math.Sqrt(O2_EQUILIBRIUM);
+        var root = (-b + Math.Sqrt(b * b + 4 * c)) / 2;
+        return Math.Clamp(root * root, O2_TRACE, O2_MAX);
+    }
 
-        // CO₂ drawdown from biological pump
-        atmo.CO2 = Math.Max(0.0001, atmo.CO2 - co2Drawdown * CO2_DRAWDOWN_RATE);
+    /// <summary>Advance atmospheric CO₂ from outgassing, weathering and the biological pump.</summary>
+    public static double StepCarbonDioxide(double co2, double timeMa, double deltaMa, double meanTempC, double planktonMean)
+    {
+        var outgassing = CO2_OUTGASSING_RATE
+            * (1 + EARLY_OUTGASSING_EXCESS * Math.Exp(-(timeMa - Kernel.SimClock.INITIAL_TIME) / OUTGASSING_DECAY_MYR));
+        var warmth = Math.Clamp(Math.Exp(CO2_WEATHERING_TEMP_FACTOR * (meanTempC - CO2_WEATHERING_REF_TEMP)), 0.1, 4);
+        var removal = CO2_WEATHERING_RATE * warmth
+            + CO2_DRAWDOWN_RATE * Math.Min(1, Math.Max(0, planktonMean) / PLANKTON_REFERENCE);
+        return Math.Clamp((co2 + outgassing * deltaMa) / (1 + removal * deltaMa), CO2_MIN, CO2_MAX);
+    }
 
-        // CH₄ oxidation (naturally decays when O₂ is present)
-        if (atmo is { O2: > 0.01, CH4: > 0 })
-        {
-            var oxidation = atmo.CH4 * 0.01 * deltaMa;
-            atmo.CH4 = Math.Max(0, atmo.CH4 - oxidation);
-        }
+    /// <summary>Advance CH₄: anaerobic production against photolysis and, once O₂ is present, oxidation.</summary>
+    private static double StepMethane(double ch4, double o2, double deltaMa, double anaerobicMean)
+    {
+        var loss = o2 > 0.01 ? 0.01 : 0.002;
+        return Math.Max(0, (ch4 + anaerobicMean * CH4_PRODUCTION_RATE * deltaMa) / (1 + loss * deltaMa));
     }
 }
 

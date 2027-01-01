@@ -16,6 +16,8 @@ namespace GeoTime.Core.Proc;
 /// <item>Same plate, land/ocean cliff: prefer land continuity — copy height and
 /// crust/rock/terrane attributes from the land cell onto the ocean cell.</item>
 /// </list>
+/// Used only on freshly generated terrain. Once plates move, columns 0 and gs-1 are neighbours like
+/// any other pair; syncing them every tick copies land into the sea whenever a coast drifts past.
 /// Climate temperature is not written here; it follows HeightMap on the next climate tick.
 /// </remarks>
 public static class GridSeamSync
@@ -59,7 +61,22 @@ public static class GridSeamSync
         // Same plate, land/ocean cliff → prefer land continuity.
         var land = landA ? a : b;
         var ocean = landA ? b : a;
-        CopyLandOnto(state, land, ocean);
+        if (TouchesOtherPlate(state, ocean) && !TouchesOtherPlate(state, land))
+        {
+            // The sea is a plate margin and must stay one, so the coast steps back instead.
+            CopyColumn(state, ocean, land);
+            return;
+        }
+        CopyColumn(state, land, ocean);
+    }
+
+    private static bool TouchesOtherPlate(SimulationState state, int cell)
+    {
+        var plate = state.PlateMap[cell];
+        foreach (var ni in Engines.BoundaryClassifier.GetNeighborIndices(
+                     cell / state.GridSize, cell % state.GridSize, state.GridSize))
+            if (state.PlateMap[ni] != plate) return true;
+        return false;
     }
 
     private static void AverageSameDomain(SimulationState state, int a, int b)
@@ -96,13 +113,13 @@ public static class GridSeamSync
         }
     }
 
-    private static void CopyLandOnto(SimulationState state, int land, int ocean)
+    private static void CopyColumn(SimulationState state, int from, int to)
     {
-        state.HeightMap[ocean] = state.HeightMap[land];
-        state.CrustThicknessMap[ocean] = state.CrustThicknessMap[land];
-        state.RockTypeMap[ocean] = state.RockTypeMap[land];
-        state.RockAgeMap[ocean] = state.RockAgeMap[land];
-        state.TerraneMap[ocean] = state.TerraneMap[land];
+        state.HeightMap[to] = state.HeightMap[from];
+        state.CrustThicknessMap[to] = state.CrustThicknessMap[from];
+        state.RockTypeMap[to] = state.RockTypeMap[from];
+        state.RockAgeMap[to] = state.RockAgeMap[from];
+        state.TerraneMap[to] = state.TerraneMap[from];
         // PlateMap already matches; SutureMap left alone (weld markers are intentional).
     }
 }

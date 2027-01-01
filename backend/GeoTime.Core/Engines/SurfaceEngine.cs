@@ -14,6 +14,9 @@ public sealed class SurfaceEngine(EventBus bus, EventLog log, uint seed, int gri
     private readonly PedogenesisEngine _pedogenesis = new(gridSize);
     private readonly Xoshiro256ss _rng = new(seed);
 
+    /// <summary>Tolerance so sums such as 5 x 0.1 still count as a full 0.5 tick.</summary>
+    internal const double TickEpsilon = 1e-9;
+
     private SimulationState? _state;
     private StratigraphyStack? _strat;
     private double _accumulator;
@@ -21,7 +24,7 @@ public sealed class SurfaceEngine(EventBus bus, EventLog log, uint seed, int gri
 
     public void Initialize(SimulationState state, StratigraphyStack strat)
     {
-        _state = state; _strat = strat; _glacial.Clear(); _prevGlaciated = 0;
+        _state = state; _strat = strat; _glacial.Clear(); _prevGlaciated = 0; _accumulator = 0;
     }
 
     public SurfaceTickResult? Tick(double timeMa, double deltaMa)
@@ -29,9 +32,9 @@ public sealed class SurfaceEngine(EventBus bus, EventLog log, uint seed, int gri
         if (_state == null || _strat == null || deltaMa <= 0) return null;
         _accumulator += deltaMa;
         SurfaceTickResult? last = null;
-        while (_accumulator >= minTick)
+        while (_accumulator >= minTick - TickEpsilon)
         {
-            _accumulator -= minTick;
+            _accumulator = Math.Max(0, _accumulator - minTick);
             last = Process(timeMa - _accumulator, minTick);
         }
         return last;
@@ -50,7 +53,7 @@ public sealed class SurfaceEngine(EventBus bus, EventLog log, uint seed, int gri
         if (gl.GlaciatedCells > _prevGlaciated * 1.2 && gl.GlaciatedCells > 10)
         {
             bus.Emit("GLACIATION_ADVANCE", new { glaciatedCells = gl.GlaciatedCells, equilibriumLineAltitude = gl.EquilibriumLineAltitude });
-            log.Record(new GeoLogEntry { TimeMa = t, Type = "ICE_AGE_ONSET", Description = $"Glaciation advancing: {gl.GlaciatedCells} cells" });
+            log.Record(new GeoLogEntry { TimeMa = t, Type = "GLACIATION_ADVANCE", Description = $"Glaciation advancing: {gl.GlaciatedCells} cells" });
         }
         _prevGlaciated = gl.GlaciatedCells;
 
@@ -58,6 +61,34 @@ public sealed class SurfaceEngine(EventBus bus, EventLog log, uint seed, int gri
     }
 
     public GlacialEngine GetGlacialEngine() => _glacial;
+
+    /// <summary>
+    /// State carried between ticks that is not in <see cref="SimulationState"/>:
+    /// [accumulator, glaciated cells, RNG (8), ice thickness per cell].
+    /// </summary>
+    public double[] CaptureTickState()
+    {
+        var ice = _glacial.IceThickness;
+        var s = new double[2 + Xoshiro256ss.StateDoubles + ice.Length];
+        s[0] = _accumulator;
+        s[1] = _prevGlaciated;
+        _rng.CopyStateTo(s.AsSpan(2));
+        for (var i = 0; i < ice.Length; i++) s[2 + Xoshiro256ss.StateDoubles + i] = ice[i];
+        return s;
+    }
+
+    /// <summary>Restore <see cref="CaptureTickState"/> output; missing trailing values are left alone.</summary>
+    public void RestoreTickState(double[]? s)
+    {
+        const int iceStart = 2 + Xoshiro256ss.StateDoubles;
+        if (s == null) return;
+        if (s.Length > 0) _accumulator = s[0];
+        if (s.Length > 1) _prevGlaciated = (int)s[1];
+        if (s.Length >= iceStart) _rng.RestoreStateFrom(s.AsSpan(2));
+        var ice = _glacial.IceThickness;
+        if (s.Length < iceStart + ice.Length) return;
+        for (var i = 0; i < ice.Length; i++) ice[i] = (float)s[iceStart + i];
+    }
 }
 
 public sealed class SurfaceTickResult

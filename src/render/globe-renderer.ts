@@ -263,11 +263,17 @@ export class GlobeRenderer {
   private globeMesh: THREE.Mesh;
   private globeMaterial: THREE.ShaderMaterial;
   private heightTexture: THREE.DataTexture;
+  /**
+   * Height-map uniform shared by the terrain and every overlay material, so
+   * replacing the texture can never leave one of them on a disposed copy.
+   */
+  private readonly heightUniform: THREE.IUniform<THREE.DataTexture>;
 
   private plateMesh: THREE.Mesh | null = null;
   private plateMaterial: THREE.ShaderMaterial | null = null;
   private plateTexture: THREE.DataTexture | null = null;
   private sutureTexture: THREE.DataTexture | null = null;
+  private plateMuted = false;
 
   private biomeMesh: THREE.Mesh | null = null;
   private biomeMaterial: THREE.ShaderMaterial | null = null;
@@ -365,6 +371,8 @@ export class GlobeRenderer {
     this.heightTexture.flipY = true;
     this.heightTexture.needsUpdate = true;
 
+    this.heightUniform = { value: this.heightTexture };
+
     // ── Biome base texture (1×1 transparent placeholder) ──────────────────
     this.biomeBaseTexture = new THREE.DataTexture(
       new Uint8Array([0, 0, 0, 0]),
@@ -380,7 +388,7 @@ export class GlobeRenderer {
     // ── Globe ShaderMaterial ──────────────────────────────────────────────
     this.globeMaterial = new THREE.ShaderMaterial({
       uniforms: {
-        uHeightMap: { value: this.heightTexture },
+        uHeightMap: this.heightUniform,
         uDisplacementScale: { value: DISPLACEMENT_SCALE },
         uSunDirection: { value: new THREE.Vector3(5, 3, 5).normalize() },
         uBiomeBase: { value: this.biomeBaseTexture },
@@ -398,14 +406,19 @@ export class GlobeRenderer {
     geometry.setAttribute('position', new THREE.BufferAttribute(ico.positions, 3));
     geometry.setAttribute('uv', new THREE.BufferAttribute(ico.uvs, 2));
     geometry.setIndex(new THREE.BufferAttribute(ico.indices, 1));
-    geometry.computeVertexNormals();
+    // On a unit sphere the normal is the position. (computeVertexNormals would give
+    // the duplicated seam vertices different normals and crack the displaced mesh.)
+    geometry.setAttribute('normal', new THREE.BufferAttribute(ico.positions.slice(), 3));
 
     this.globeMesh = new THREE.Mesh(geometry, this.globeMaterial);
     this.scene.add(this.globeMesh);
 
     // ── Ocean water sphere (sits at sea level = radius 1.0) ───────────────
     // Semi-transparent sphere that visually covers all below-sea-level cells.
-    const waterGeometry = new THREE.SphereGeometry(1.0, 32, 16);
+    // Flat facets sink below the true sphere (a 32×16 sphere by up to ~1 900 m at
+    // this displacement scale, so shallow sea floor showed through). Reusing the
+    // terrain's own mesh makes both sink identically: any cell below sea level is
+    // under the water facet, whatever the resolution, at no extra vertex memory.
     const waterMaterial = new THREE.MeshPhongMaterial({
       color: 0x006994,
       transparent: true,
@@ -415,7 +428,7 @@ export class GlobeRenderer {
       shininess: 100,
       specular: new THREE.Color(0x334466),
     });
-    const waterMesh = new THREE.Mesh(waterGeometry, waterMaterial);
+    const waterMesh = new THREE.Mesh(geometry, waterMaterial);
     this.scene.add(waterMesh);
     this._waterMesh = waterMesh;
   }
@@ -443,15 +456,7 @@ export class GlobeRenderer {
     this.heightTexture.flipY = true;
     this.heightTexture.needsUpdate = true;
 
-    this.globeMaterial.uniforms.uHeightMap.value = this.heightTexture;
-
-    // Keep overlays in sync with the terrain displacement.
-    if (this.biomeMaterial) {
-      this.biomeMaterial.uniforms.uHeightMap.value = this.heightTexture;
-    }
-    if (this.plateMaterial) {
-      this.plateMaterial.uniforms.uHeightMap.value = this.heightTexture;
-    }
+    this.heightUniform.value = this.heightTexture;
 
     // Save a CPU-side reference for first-person terrain height sampling.
     // The DataTexture keeps this array alive, so saving the same reference is safe.
@@ -487,27 +492,15 @@ export class GlobeRenderer {
     this.plateTexture.needsUpdate = true;
 
     if (!this.plateMesh) {
-      const emptySuture = new Float32Array(plateData.length);
-      this.sutureTexture = new THREE.DataTexture(
-        emptySuture,
-        gridSize,
-        gridSize,
-        THREE.RedFormat,
-        THREE.FloatType,
-      );
-      this.sutureTexture.magFilter = THREE.NearestFilter;
-      this.sutureTexture.minFilter = THREE.NearestFilter;
-      this.sutureTexture.wrapS = THREE.RepeatWrapping;
-      this.sutureTexture.flipY = true;
-      this.sutureTexture.needsUpdate = true;
+      if (!this.sutureTexture) this.updateSutureMap(new Uint8Array(plateData.length), gridSize);
 
       this.plateMaterial = new THREE.ShaderMaterial({
         uniforms: {
           uPlateMap: { value: this.plateTexture },
           uSutureMap: { value: this.sutureTexture },
-          uHeightMap: { value: this.heightTexture },
+          uHeightMap: this.heightUniform,
           uDisplacementScale: { value: DISPLACEMENT_SCALE },
-          uMuted: { value: 0.0 },
+          uMuted: { value: this.plateMuted ? 1.0 : 0.0 },
           uGridSize: { value: gridSize },
         },
         vertexShader: plateVertexShader,
@@ -693,7 +686,7 @@ export class GlobeRenderer {
       this.biomeMaterial = new THREE.ShaderMaterial({
         uniforms: {
           uBiomeMap: { value: this.biomeTexture },
-          uHeightMap: { value: this.heightTexture },
+          uHeightMap: this.heightUniform,
           uDisplacementScale: { value: DISPLACEMENT_SCALE },
         },
         vertexShader: biomeVertexShader,
@@ -806,6 +799,7 @@ export class GlobeRenderer {
 
   /** Dim plate overlay before plate-tectonics onset (proto-lithosphere era). */
   setPlateOverlayMuted(muted: boolean): void {
+    this.plateMuted = muted;
     if (this.plateMaterial) {
       this.plateMaterial.uniforms.uMuted.value = muted ? 1.0 : 0.0;
     }
@@ -837,7 +831,7 @@ export class GlobeRenderer {
    * @param gridSize   - Width/height of the square grid.
    * @param eventType  - EventType name used to pick the colour palette.
    */
-  updateEventLayerMap(values: number[], gridSize: number, eventType: string): void {
+  updateEventLayerMap(values: ArrayLike<number>, gridSize: number, eventType: string): void {
     const cellCount = gridSize * gridSize;
     const rgba = new Uint8Array(cellCount * 4);
 
@@ -875,7 +869,7 @@ export class GlobeRenderer {
       this.eventLayerMaterial = new THREE.ShaderMaterial({
         uniforms: {
           uEventMap:          { value: this.eventLayerTexture },
-          uHeightMap:         { value: this.heightTexture },
+          uHeightMap:         this.heightUniform,
           uDisplacementScale: { value: DISPLACEMENT_SCALE },
         },
         vertexShader: eventLayerVertexShader,
@@ -894,8 +888,9 @@ export class GlobeRenderer {
   setEventLayerVisible(visible: boolean): void {
     if (this.eventLayerMesh) {
       this.eventLayerMesh.visible = visible;
-      if (visible && !this.eventLayerMesh.parent) {
-        this.scene.add(this.eventLayerMesh);
+      if (visible) {
+        this._ensureOverlayInScene(this.eventLayerMesh);
+        this.eventLayerMesh.renderOrder = 3;
       }
     }
   }
@@ -940,28 +935,17 @@ export class GlobeRenderer {
     this.globeMesh.geometry.dispose();
     this.scene.remove(this.globeMesh);
 
-    if (this.plateMesh) {
-      this.plateTexture?.dispose();
-      this.plateMaterial?.dispose();
-      this.plateMesh.geometry.dispose();
-      this.scene.remove(this.plateMesh);
-    }
-
-    if (this.biomeMesh) {
-      this.biomeTexture?.dispose();
-      this.biomeMaterial?.dispose();
-      this.scene.remove(this.biomeMesh);
-    }
-
-    if (this.biomeBaseTexture) {
-      this.biomeBaseTexture.dispose();
-    }
-
-    if (this._waterMesh) {
-      (this._waterMesh.material as THREE.MeshPhongMaterial).dispose();
-      this._waterMesh.geometry.dispose();
-      this.scene.remove(this._waterMesh);
-    }
+    // Overlays and water share the globe geometry, disposed above.
+    this.plateTexture?.dispose();
+    this.sutureTexture?.dispose();
+    this.plateMaterial?.dispose();
+    this.biomeTexture?.dispose();
+    this.biomeMaterial?.dispose();
+    this.eventLayerTexture?.dispose();
+    this.eventLayerMaterial?.dispose();
+    this.biomeBaseTexture?.dispose();
+    (this._waterMesh?.material as THREE.Material | undefined)?.dispose();
+    this.scene.clear();
 
     if (this._windCanvas) {
       this._windCanvas.remove();
@@ -1241,8 +1225,9 @@ export class GlobeRenderer {
         Math.sin(latR1),
         Math.cos(latR1) * Math.sin(lonR1),
       );
-      // Skip particles on back-face of globe (dot with camera direction < threshold)
-      if (this._windScratch.dot(camPos) < 0.08) continue;
+      // Skip particles beyond the horizon: a point p on the unit sphere is in view
+      // only when p·camera > 1.
+      if (this._windScratch.dot(camPos) < 1) continue;
 
       this._windScratch.project(this.camera);
       if (this._windScratch.z > 1) continue; // behind clip plane

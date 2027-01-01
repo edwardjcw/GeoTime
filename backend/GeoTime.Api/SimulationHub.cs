@@ -14,7 +14,7 @@ namespace GeoTime.Api;
 /// caller so the frontend can update its GPU textures without a separate REST
 /// round-trip.
 /// </summary>
-public sealed class SimulationHub(SimulationOrchestrator sim) : Hub
+public sealed class SimulationHub(SimulationOrchestrator sim, SimulationBroadcaster broadcaster) : Hub
 {
     /// <summary>Generate a new planet and broadcast the result to all clients.</summary>
     public async Task GeneratePlanet(uint seed)
@@ -38,32 +38,44 @@ public sealed class SimulationHub(SimulationOrchestrator sim) : Hub
     /// After each step a compact binary state bundle (height + temperature + precipitation
     /// as raw float32 bytes) is pushed via "StateBundleData" so the frontend can update
     /// its GPU textures without polling REST endpoints.
+    ///
+    /// Throws when <paramref name="deltaMa"/> is not a positive number or <paramref name="steps"/> is
+    /// out of range; each step is capped at <see cref="RequestLimits.MaxDeltaMa"/>.
     /// </summary>
     public async Task AdvanceSimulation(double deltaMa, int steps = 1)
     {
-        if (deltaMa <= 0 || steps < 1) return;
+        if (steps is < 1 or > RequestLimits.MaxSteps)
+            throw new HubException($"steps must be between 1 and {RequestLimits.MaxSteps}.");
+        if (!RequestLimits.TryGetStep(deltaMa / steps, out var stepSize))
+            throw new HubException("deltaMa must be a positive, finite number.");
 
-        var stepSize = deltaMa / steps;
         for (var i = 0; i < steps; i++)
         {
             var step = i;
-            await sim.AdvanceSimulationAsync(stepSize, async phase =>
+            // Mid-tick updates go through a queue so that a slow caller cannot stall the tick.
+            // Leaving this block waits for them, which keeps them ahead of SimulationTick.
+            await using (var push = new SimulationPushQueue(Clients.Caller))
             {
-                await Clients.Caller.SendAsync("SimulationProgress", new
+                await sim.AdvanceSimulationAsync(stepSize, phase =>
                 {
-                    phase,
-                    step = step + 1,
-                    totalSteps = steps,
-                    timeMa = sim.GetCurrentTime(),
-                });
+                    push.Post("SimulationProgress", new
+                    {
+                        phase,
+                        step = step + 1,
+                        totalSteps = steps,
+                        timeMa = sim.GetCurrentTime(),
+                    });
 
-                // S8: Push incremental height-only update after tectonic collision
-                // and after surface processing so the globe shows terrain changes mid-tick.
-                if (phase is "tectonic:collision" or "surface")
-                {
-                    await PushIncrementalHeightAsync(phase);
-                }
-            });
+                    // S8: Push incremental height-only update after tectonic collision
+                    // and after surface processing so the globe shows terrain changes mid-tick.
+                    if (phase is "tectonic:collision" or "surface")
+                        push.PostHeight(phase, sim.State.HeightMap);
+
+                    if (phase == "complete")
+                        broadcaster.Queue.PostFeaturesUpdated(sim);
+                    return Task.CompletedTask;
+                });
+            }
 
             await Clients.Caller.SendAsync("SimulationTick", new
             {
@@ -73,7 +85,6 @@ public sealed class SimulationHub(SimulationOrchestrator sim) : Hub
             });
 
             await PushStateBundleAsync();
-            await PushFeaturesUpdatedAsync(currentTick: sim.State.FeatureRegistry.LastUpdatedTick);
         }
 
         await Clients.Caller.SendAsync("SimulationAdvanceComplete", new
@@ -100,58 +111,6 @@ public sealed class SimulationHub(SimulationOrchestrator sim) : Hub
         Buffer.BlockCopy(temp,   0, bundle, floatBytes,     floatBytes);
         Buffer.BlockCopy(precip, 0, bundle, floatBytes * 2, floatBytes);
         await Clients.Caller.SendAsync("StateBundleData", bundle);
-    }
-
-    /// <summary>
-    /// S8: Push a height-only incremental update to the caller so the globe shows
-    /// terrain changes mid-tick (e.g. after tectonic collision or surface erosion).
-    /// Includes a <c>phase</c> field so the frontend knows which processing stage
-    /// produced this intermediate snapshot.
-    /// </summary>
-    private async Task PushIncrementalHeightAsync(string phase)
-    {
-        var height = sim.State.HeightMap;
-        var floatBytes = height.Length * sizeof(float);
-        var bundle = new byte[floatBytes];
-        Buffer.BlockCopy(height, 0, bundle, 0, floatBytes);
-        await Clients.Caller.SendAsync("IncrementalStateData", new
-        {
-            phase,
-            heightMap = bundle,
-        });
-    }
-
-    /// <summary>
-    /// Broadcast <c>FeaturesUpdated</c> to all clients with the labels of features that
-    /// changed during the most recent tick (i.e. features whose latest snapshot was
-    /// created at <paramref name="currentTick"/>).
-    /// </summary>
-    private async Task PushFeaturesUpdatedAsync(long currentTick)
-    {
-        var changedLabels = sim.State.FeatureRegistry.Features.Values
-            .Where(f => f.History.Count > 0
-                     && f.Current.SimTickCreated == currentTick
-                     && f.Current.Status != GeoTime.Core.Models.FeatureStatus.Extinct)
-            .Select(f => new
-            {
-                id        = f.Id,
-                name      = f.Current.Name,
-                type      = f.Type.ToString(),
-                centerLat = f.Current.CenterLat,
-                centerLon = f.Current.CenterLon,
-                status    = f.Current.Status.ToString(),
-                formerNames = f.FormerNames,
-            })
-            .ToList();
-
-        if (changedLabels.Count > 0)
-        {
-            await Clients.All.SendAsync("FeaturesUpdated", new
-            {
-                tick   = currentTick,
-                labels = changedLabels,
-            });
-        }
     }
 
     /// <summary>

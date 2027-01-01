@@ -19,9 +19,9 @@ namespace GeoTime.Core.Engines;
 ///   thin global layer (1 m) in every other cell.
 /// </description></item>
 /// <item><term>VOLCANIC_ERUPTION (VEI ≥ 8 — flood basalt)</term><description>
-///   Deposits <see cref="LayerEventType.VolcanicAsh"/> in a cone downwind of the
-///   source and a planet-wide <see cref="LayerEventType.VolcanicSoot"/> horizon.
-///   Intensity threshold ≥ 0.9 is used as a proxy for a VEI-8+ eruption.
+///   Deposits <see cref="LayerEventType.VolcanicAsh"/> around the source. An eruption of
+///   intensity ≥ 0.9 (a proxy for VEI 8+) also leaves a planet-wide
+///   <see cref="LayerEventType.VolcanicSoot"/> horizon, at most once every 25 Ma.
 /// </description></item>
 /// <item><term>GRB (gamma-ray burst)</term><description>
 ///   Deposits a thin <see cref="LayerEventType.GammaRayBurst"/> layer globally
@@ -64,6 +64,20 @@ public sealed class EventDepositionEngine
     /// <summary>Radius in km around the eruption source that receives volcanic ash.</summary>
     private const double VolcanicAshRadiusKm = 500.0;
 
+    /// <summary>Least intensity treated as an extinction-scale (VEI 8+) eruption.</summary>
+    private const double GlobalSootIntensity = 0.9;
+
+    /// <summary>
+    /// Least time between global soot horizons (Ma), about the spacing of flood-basalt provinces on Earth.
+    /// </summary>
+    private const double GlobalSootIntervalMa = 25.0;
+
+    /// <summary>Ash falls closer together than this (Ma) form one layer.</summary>
+    private const double AshMergeWindowMa = 5.0;
+
+    /// <summary>Time of the last global soot horizon, or null if there has been none.</summary>
+    public double? LastGlobalSootMa { get; set; }
+
     /// <summary>Thickness in metres of the volcanic ash layer near the source.</summary>
     private const float VolcanicAshThicknessM = 0.5f;
 
@@ -105,7 +119,7 @@ public sealed class EventDepositionEngine
                     break;
 
                 case "VOLCANIC_ERUPTION" when evt.Location.HasValue:
-                    DepositVolcanicHorizons(state, stratigraphy, evt, currentTimeMa, n, gs);
+                    DepositVolcanicHorizons(stratigraphy, evt, currentTimeMa, n, gs);
                     break;
 
                 case "GRB":
@@ -179,32 +193,36 @@ public sealed class EventDepositionEngine
         });
     }
 
-    private static void DepositVolcanicHorizons(
-        SimulationState state, StratigraphyStack stratigraphy,
+    private void DepositVolcanicHorizons(
+        StratigraphyStack stratigraphy,
         GeoLogEntry evt, double timeMa, int n, int gs)
     {
-        // Only flood-basalt-scale eruptions deposit global soot (proxy: no intensity field on
-        // GeoLogEntry, so we deposit ash near source and a thin global soot everywhere).
         var srcLat = (double)evt.Location!.Value.Lat;
         var srcLon = (double)evt.Location!.Value.Lon;
 
-        Parallel.For(0, n, i =>
+        // Only rows within the ash radius can be reached.
+        var reachDeg = VolcanicAshRadiusKm / PlanetRadiusKm * 180.0 / Math.PI;
+        var firstRow = Math.Max(0, (int)((90.0 - srcLat - reachDeg) / 180.0 * gs));
+        var lastRow  = Math.Min(gs - 1, (int)((90.0 - srcLat + reachDeg) / 180.0 * gs));
+        Parallel.For(firstRow * gs, (lastRow + 1) * gs, i =>
         {
             var (lat, lon) = CellToLatLon(i, gs);
-            var distKm = GreatCircleKm(srcLat, srcLon, lat, lon);
-
-            if (distKm <= VolcanicAshRadiusKm)
+            if (GreatCircleKm(srcLat, srcLon, lat, lon) > VolcanicAshRadiusKm) return;
+            stratigraphy.PushOrMerge(i, new StratigraphicLayer
             {
-                stratigraphy.PushLayer(i, new StratigraphicLayer
-                {
-                    RockType     = RockType.IGN_TUFF,
-                    AgeDeposited = timeMa,
-                    Thickness    = VolcanicAshThicknessM,
-                    EventType    = LayerEventType.VolcanicAsh,
-                    EventId      = evt.Type,
-                });
-            }
+                RockType     = RockType.IGN_TUFF,
+                AgeDeposited = timeMa,
+                Thickness    = VolcanicAshThicknessM,
+                EventType    = LayerEventType.VolcanicAsh,
+                EventId      = evt.Type,
+            }, AshMergeWindowMa);
+        });
 
+        if (evt.Intensity is not >= GlobalSootIntensity) return;
+        if (LastGlobalSootMa is { } last && timeMa - last < GlobalSootIntervalMa) return;
+        LastGlobalSootMa = timeMa;
+        Parallel.For(0, n, i =>
+        {
             stratigraphy.PushLayer(i, new StratigraphicLayer
             {
                 RockType              = RockType.SED_SHALE,

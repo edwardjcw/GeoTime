@@ -7,24 +7,26 @@ using System.Numerics;
 
 namespace GeoTime.Core.Engines;
 
-/// <summary>Per-phase millisecond breakdown from the most recent <see cref="TectonicEngine.AdvectPlates"/> call.</summary>
+/// <summary>Per-phase breakdown of the most recent plate advection pass (milliseconds).</summary>
 public sealed record AdvectionPhaseTimings
 {
-    public long PrecomputeMs { get; init; }
-    public long Phase1DestMapMs { get; init; }
-    public long Phase2ScatterCollisionMs { get; init; }
-    public long Phase3GapFillMs { get; init; }
-    public long GapPlateAssignMs { get; init; }
-    public long CommitMs { get; init; }
-    public long StratigraphyRemapMs { get; init; }
-    public long TotalMs { get; init; }
-    public bool Phase1UsedGpu { get; init; }
-    public bool Phase2UsedGpu { get; init; }
-    public bool Phase3UsedGpu { get; init; }
-    /// <summary>GPU collision scatter kernel time when Phase 2 used GPU; otherwise 0.</summary>
-    public long GpuCollisionScatterMs { get; init; }
-    /// <summary>GPU collision apply kernel time when Phase 2 used GPU; otherwise 0.</summary>
-    public long GpuCollisionApplyMs { get; init; }
+    /// <summary>Working out which plate covers each cell.</summary>
+    public double ResolveMs { get; init; }
+    /// <summary>Moving the per-cell maps and applying overlap/rift effects.</summary>
+    public double ResampleMs { get; init; }
+    /// <summary>Moving the stratigraphic columns.</summary>
+    public double StratigraphyRemapMs { get; init; }
+    public double TotalMs { get; init; }
+}
+
+/// <summary>Accumulated time per tectonic phase over one <see cref="TectonicEngine.Tick"/> (milliseconds).</summary>
+public sealed class TectonicPhaseTimings
+{
+    public double AdvectionMs { get; set; }
+    public double CollisionMs { get; set; }
+    public double BoundaryMs { get; set; }
+    public double DynamicsMs { get; set; }
+    public double VolcanismMs { get; set; }
 }
 
 /// <summary>
@@ -33,6 +35,15 @@ public sealed record AdvectionPhaseTimings
 public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, double minTickInterval = 0.1, GpuComputeService? gpu = null)
 {
     private const double ISOSTATIC_RATIO = 2.7 / 3.3;
+    /// <summary>
+    /// Height (m) that crust of zero thickness would float at. Puts ordinary 35 km continents near
+    /// +1360 m, below mountain height, and 7 km ocean crust near −3700 m.
+    /// </summary>
+    private const float ISOSTATIC_DATUM_M = -5000f;
+
+    /// <summary>Height (m) at which crust of the given thickness floats.</summary>
+    internal static double EquilibriumHeight(double crustKm)
+        => crustKm * 1000 * (1 - ISOSTATIC_RATIO) + ISOSTATIC_DATUM_M;
     private const double DEG2RAD = Math.PI / 180.0;
     private const double TWO_PI = 2 * Math.PI;
 
@@ -59,14 +70,42 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     /// </summary>
     private const double MIN_RIFT_PLATE_FRACTION = 0.02; // 2% of total cells
 
-    /// <summary>Maximum number of plates allowed to prevent unbounded growth.</summary>
+    /// <summary>Maximum number of plates alive at once.</summary>
     private const int MAX_PLATES = 30;
 
     /// <summary>Accumulated continental-collision Ma before merging two converging plates.</summary>
-    private const double COLLISION_MERGE_THRESHOLD_MA = 30.0;
+    private const double COLLISION_MERGE_THRESHOLD_MA = 40.0;
 
-    /// <summary>BF-2: Extra collision uplift (m/Ma) applied on cont-cont boundary cells.</summary>
-    private const double COLLISION_WELD_UPLIFT_PER_MA = 120.0;
+    /// <summary>Uplift of a continental collision front, metres per Ma per °/Ma of closing speed.</summary>
+    private const double COLLISION_UPLIFT_PER_MA = 280.0;
+
+    /// <summary>Uplift where one plate overrides another during advection (metres per Ma).</summary>
+    private const double CONTINENTAL_OVERLAP_UPLIFT_PER_MA = 50.0;
+    private const double OCEANIC_OVERLAP_UPLIFT_PER_MA = 10.0;
+
+    /// <summary>Crust thicker than this (km) is too weak to hold itself up and spreads sideways.</summary>
+    private const float SPREADING_CRUST_KM = 40f;
+
+    /// <summary>Time (Ma) for over-thickened crust to spread out, as Tibet is doing today.</summary>
+    private const double CRUST_SPREADING_TIME_MA = 25.0;
+
+    /// <summary>Time (Ma) for a continental collision to bring two plates to a common motion.</summary>
+    private const double COLLISION_BRAKING_TIME_MA = 15.0;
+
+    /// <summary>
+    /// Plate speeds (°/Ma about the Euler pole). 1°/Ma is up to 11 cm/yr, so this spans about
+    /// 2–13 cm/yr, the range of plates on Earth.
+    /// </summary>
+    internal const double MIN_PLATE_RATE = 0.2, MAX_PLATE_RATE = 1.2;
+
+    /// <summary>Uplift fades to zero as terrain nears this height; gravity limits real ranges to about 9 km.</summary>
+    private const float MAX_MOUNTAIN_HEIGHT_M = 9000f;
+
+    /// <summary>Deepest trench floor (metres).</summary>
+    private const float MIN_TRENCH_DEPTH_M = -11000f;
+
+    /// <summary>Thickest crust a collision can build (km), as under Tibet.</summary>
+    private const float MAX_CRUST_KM = 70f;
 
     /// <summary>BF-2: Height (m) assigned when filling an ocean gap between colliding continents.</summary>
     private const float COLLISION_WELD_BRIDGE_HEIGHT_M = 120f;
@@ -74,10 +113,28 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     /// <summary>BF-2: Minimum crust (km) for welded bridge cells.</summary>
     private const float COLLISION_WELD_BRIDGE_CRUST_KM = 28f;
 
+    /// <summary>A plate counts as continental when at least this share of its area is continental crust.</summary>
+    internal const double CONTINENTAL_PLATE_AREA_FRACTION = 0.15;
+
+    /// <summary>Thickness (km) at which an arc stops growing, and its growth rate per °/Ma of closing speed.</summary>
+    private const float MATURE_ARC_CRUST_KM = 35f;
+    private const double ARC_GROWTH_KM_PER_MA = 0.5;
+
+    /// <summary>Longest plate step in cells; longer ticks are split so collisions are not jumped over.</summary>
+    private const double MAX_CELLS_PER_STEP = 4;
+    private const int MAX_STEPS_PER_TICK = 16;
+
+    /// <summary>Longest boundary-process step (Ma) used inside long ticks.</summary>
+    private const double MAX_SUB_TICK_MA = 1.0;
+
+    /// <summary>Least time between supercontinent breakups (Ma).</summary>
+    private const double MIN_BREAKUP_INTERVAL_MA = 10.0;
+
+    /// <summary>Least time between new plates forming at rifts (Ma).</summary>
+    private const double MIN_NUCLEATION_INTERVAL_MA = 40.0;
+
     public StratigraphyStack Stratigraphy { get; } = new();
-    private readonly BoundaryClassifier _classifier = new();
-    private readonly VolcanismEngine _volcanism = new();
-    private Xoshiro256ss _rng = new(seed);
+    private readonly Xoshiro256ss _rng = new(seed);
 
     private List<PlateInfo> _plates = [];
     private List<HotspotInfo> _hotspots = [];
@@ -87,19 +144,33 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     private double _accumulator;
 
     /// <summary>
+    /// Rotation (radians) each plate has built up since cells last moved. Cells move only once a
+    /// plate has travelled a whole cell, so slow ticks lose nothing to rounding.
+    /// </summary>
+    private double[] _pendingAngles = [];
+    private double _pendingMa;
+    private long _advectionSteps;
+    private int _initialPlateCount;
+    private double _lastBreakupMa = double.NegativeInfinity;
+    private double _lastNucleationMa = double.NegativeInfinity;
+
+    /// <summary>
     /// True after plate-coupled crust has been established (either via P2 generation when
     /// onset ≤ start, or via the one-time BF-2 onset transition).
     /// </summary>
     private bool _onsetCrustTransitionApplied;
 
-    /// <summary>S1: Cached boundary cells reused across sub-ticks within a single Tick.</summary>
-    private List<BoundaryCell>? _cachedBoundaries;
+    /// <summary>Boundary cells from the latest classification; replaced, never modified, by later ticks.</summary>
+    private volatile List<BoundaryCell>? _boundaries;
 
     /// <summary>Accumulated continental-collision duration per plate pair (normalized key).</summary>
     private readonly Dictionary<long, double> _collisionDurations = new();
 
     /// <summary>Timing breakdown from the most recent plate advection pass.</summary>
     public AdvectionPhaseTimings LastAdvectionPhaseTimings { get; private set; } = new();
+
+    /// <summary>Time per phase over the most recent tick.</summary>
+    public TectonicPhaseTimings LastPhaseTimings { get; private set; } = new();
 
     /// <summary>Simulation time (Ma) when lateral plate motion begins. Default −3800 (3.8 Ga).</summary>
     public double PlateTectonicsOnsetMa { get; set; } = SimulationPlanetConfig.DefaultPlateTectonicsOnsetMa;
@@ -121,758 +192,484 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         _hotspots = hotspots;
         _atmosphere = atmosphere;
         _state = state;
-        var cellCount = state.CellCount;
-        for (var i = 0; i < cellCount; i++)
-        {
-            var plate = plates[state.PlateMap[i]];
-            Stratigraphy.InitializeBasement(i, plate.IsOceanic, state.RockAgeMap[i]);
-        }
+        Stratigraphy.EnsureCapacity(state.CellCount);
+        for (var i = 0; i < state.CellCount; i++)
+            Stratigraphy.InitializeBasement(i, !IsContinental(state, i), state.RockAgeMap[i]);
 
         // P2 already ran at gen when onset ≤ INITIAL_TIME; otherwise BF-2 transition waits for onset.
         _onsetCrustTransitionApplied = IsPlateTectonicsActive(SimClock.INITIAL_TIME);
         _collisionDurations.Clear();
+        _accumulator = 0;
+        _pendingAngles = new double[plates.Count];
+        _pendingMa = 0;
+        _advectionSteps = 0;
+        _initialPlateCount = plates.Count;
+        _lastBreakupMa = double.NegativeInfinity;
+        _lastNucleationMa = double.NegativeInfinity;
+        _boundaries = null;
     }
 
-    public List<EruptionRecord> Tick(double timeMa, double deltaMa)
+    /// <summary>True when the crust at a cell is thick enough to be continental.</summary>
+    internal static bool IsContinental(SimulationState state, int cell)
+        => state.CrustThicknessMap[cell] >= PlateAdvector.ContinentalCrustKm;
+
+    /// <summary>True when this side of a convergent boundary is the one sinking into the mantle.</summary>
+    internal static bool IsSubducting(SimulationState state, BoundaryCell b)
     {
-        if (_state == null || deltaMa <= 0) return [];
-        _accumulator += deltaMa;
-        var all = new List<EruptionRecord>();
-
-        // Snapshot heights before sub-ticks to compute dirty mask afterward.
-        var cc = _state.CellCount;
-        var prevHeight = new float[cc];
-        Array.Copy(_state.HeightMap, prevHeight, cc);
-
-        // ── Plate advection: apply once per Tick with the full deltaMa so that
-        //    rotation angles are large enough to produce meaningful grid-cell
-        //    movement.  Sub-tick boundary processes then operate on the updated
-        //    plate configuration.  Before plate-tectonics onset, skip lateral
-        //    motion and boundary classification (stagnant-lid / vertical only).
-        if (IsPlateTectonicsActive(timeMa))
-        {
-            MaybeApplyOnsetCrustTransition(_state, timeMa);
-            AdvectPlates(_state, deltaMa, timeMa);
-            ConsolidatePlateFragments(_state);
-            ManagePlateLifecycle(_state, timeMa);
-            UpdatePlateCenters(_state);
-            _cachedBoundaries = ClassifyBoundaries(_state.PlateMap, _plates, _state.GridSize, timeMa);
-        }
-        else
-        {
-            _cachedBoundaries = [];
-        }
-
-        while (_accumulator >= minTickInterval)
-        {
-            _accumulator -= minTickInterval;
-            var subTime = timeMa - _accumulator;
-            all.AddRange(ProcessTick(subTime, minTickInterval));
-        }
-
-        _cachedBoundaries = null;
-
-        // Boundary/isostasy sub-ticks can reopen wrap cliffs after AdvectPlates sync.
-        GridSeamSync.SyncAntimeridian(_state);
-
-        // Update dirty mask: cells where height changed by > 0.5 m need reprocessing.
-        var heightMap = _state.HeightMap;
-        var dirty = _state.DirtyMask;
-        const float DirtyThreshold = 0.5f;
-        for (var i = 0; i < cc; i++)
-            dirty[i] = MathF.Abs(heightMap[i] - prevHeight[i]) > DirtyThreshold;
-
-        return all;
+        if (IsContinental(state, b.CellIndex)) return false;
+        if (b.NeighborIndex < 0 || IsContinental(state, b.NeighborIndex)) return true;
+        float mine = state.RockAgeMap[b.CellIndex], theirs = state.RockAgeMap[b.NeighborIndex];
+        return mine < theirs || (mine == theirs && b.Plate1 < b.Plate2); // older floor is denser
     }
 
     public async Task<List<EruptionRecord>> TickAsync(double timeMa, double deltaMa, Func<string, Task>? onSubPhase = null)
     {
+        // Progress is reported once per phase; waiting here keeps the order callers rely on.
+        await Task.Yield();
+        return Tick(timeMa, deltaMa, onSubPhase == null ? null : p => onSubPhase(p).GetAwaiter().GetResult());
+    }
+
+    public List<EruptionRecord> Tick(double timeMa, double deltaMa, Action<string>? onSubPhase = null)
+    {
         if (_state == null || deltaMa <= 0) return [];
-        _accumulator += deltaMa;
+        var state = _state;
+        var timings = new TectonicPhaseTimings();
+        LastPhaseTimings = timings;
         var all = new List<EruptionRecord>();
+        var reported = new HashSet<string>();
+        void Report(string phase)
+        {
+            if (onSubPhase != null && reported.Add(phase)) onSubPhase(phase);
+        }
 
-        var cc = _state.CellCount;
+        // Snapshot heights before sub-ticks to compute dirty mask afterward.
+        var cc = state.CellCount;
         var prevHeight = new float[cc];
-        Array.Copy(_state.HeightMap, prevHeight, cc);
+        Array.Copy(state.HeightMap, prevHeight, cc);
 
-        if (IsPlateTectonicsActive(timeMa))
+        var steps = StepCount(timeMa, deltaMa);
+        var dt = deltaMa / steps;
+        for (var step = 1; step <= steps; step++)
         {
-            MaybeApplyOnsetCrustTransition(_state, timeMa);
-            AdvectPlates(_state, deltaMa, timeMa);
-            if (onSubPhase != null) await onSubPhase("tectonic:advection");
+            var t = timeMa - deltaMa + dt * step;
+            List<BoundaryCell> boundaries = [];
+            Report("tectonic:advection");
+            if (IsPlateTectonicsActive(t))
+            {
+                var sw = Stopwatch.StartNew();
+                MaybeApplyOnsetCrustTransition(state, t);
+                var moved = AccumulateMotion(state, dt, t);
+                timings.AdvectionMs += sw.Elapsed.TotalMilliseconds;
 
-            ConsolidatePlateFragments(_state);
-            ManagePlateLifecycle(_state, timeMa);
-            UpdatePlateCenters(_state);
+                Report("tectonic:collision");
+                sw.Restart();
+                if (moved)
+                {
+                    ConsolidatePlateFragments(state);
+                    ManagePlateLifecycle(state, t);
+                    MaybeBreakUpSupercontinent(state, t);
+                }
+                SpreadThickCrust(state, dt);
+                UpdatePlateProperties(state);
+                timings.CollisionMs += sw.Elapsed.TotalMilliseconds;
 
-            _cachedBoundaries = ClassifyBoundaries(_state.PlateMap, _plates, _state.GridSize, timeMa);
+                sw.Restart();
+                boundaries = ClassifyBoundaries(state, t);
+                _boundaries = boundaries;
+                timings.BoundaryMs += sw.Elapsed.TotalMilliseconds;
+            }
+            else
+            {
+                Report("tectonic:collision");
+            }
+
+            Report("tectonic:boundaries");
+            Report("tectonic:dynamics");
+            _accumulator += dt;
+            var subTick = Math.Clamp(dt / 10, minTickInterval, Math.Max(minTickInterval, MAX_SUB_TICK_MA));
+            while (_accumulator >= subTick)
+            {
+                _accumulator -= subTick;
+                all.AddRange(ProcessTick(t - _accumulator, subTick, boundaries, timings));
+            }
         }
-        else
-        {
-            _cachedBoundaries = [];
-            if (onSubPhase != null) await onSubPhase("tectonic:advection");
-        }
+        Report("tectonic:volcanism");
 
-        if (onSubPhase != null) await onSubPhase("tectonic:collision");
-
-        while (_accumulator >= minTickInterval)
-        {
-            _accumulator -= minTickInterval;
-            var subTime = timeMa - _accumulator;
-
-            if (onSubPhase != null) await onSubPhase("tectonic:boundaries");
-
-            all.AddRange(ProcessTick(subTime, minTickInterval));
-
-            if (onSubPhase != null) await onSubPhase("tectonic:dynamics");
-        }
-
-        _cachedBoundaries = null;
-
-        // Boundary/isostasy sub-ticks can reopen wrap cliffs after AdvectPlates sync.
-        GridSeamSync.SyncAntimeridian(_state);
-
-        // Update dirty mask
-        var heightMap = _state.HeightMap;
-        var dirty = _state.DirtyMask;
+        // Update dirty mask: cells where height changed by > 0.5 m need reprocessing.
+        var heightMap = state.HeightMap;
+        var dirty = state.DirtyMask;
         const float DirtyThreshold = 0.5f;
         for (var i = 0; i < cc; i++)
             dirty[i] = MathF.Abs(heightMap[i] - prevHeight[i]) > DirtyThreshold;
 
-        if (onSubPhase != null) await onSubPhase("tectonic:volcanism");
-
         return all;
     }
 
-    private List<EruptionRecord> ProcessTick(double timeMa, double deltaMa)
+    /// <summary>Number of steps needed to keep the fastest plate under <see cref="MAX_CELLS_PER_STEP"/>.</summary>
+    private int StepCount(double timeMa, double deltaMa)
+    {
+        var fastest = 0.0;
+        foreach (var p in _plates)
+            if (p.Area > 0) fastest = Math.Max(fastest, Math.Abs(p.AngularVelocity.Rate));
+        var cells = fastest * GetPlateMobilityFactor(timeMa) * deltaMa / 360.0 * _state!.GridSize;
+        return (int)Math.Clamp(Math.Ceiling(cells / MAX_CELLS_PER_STEP), 1, MAX_STEPS_PER_TICK);
+    }
+
+    private List<EruptionRecord> ProcessTick(
+        double timeMa, double deltaMa, List<BoundaryCell> boundaries, TectonicPhaseTimings timings)
     {
         var state = _state!;
-        var gs = state.GridSize;
 
-        var boundaries = _cachedBoundaries ?? ClassifyBoundaries(state.PlateMap, _plates, gs, timeMa);
-        ProcessBoundaryDynamics(boundaries, deltaMa, timeMa, state);
-        WeldConvergentContinentalMargins(boundaries, deltaMa, state);
+        var sw = Stopwatch.StartNew();
+        ProcessConvergent(boundaries, deltaMa, timeMa, state);
+        ProcessDivergent(boundaries, deltaMa, timeMa, state);
+        timings.BoundaryMs += sw.Elapsed.TotalMilliseconds;
+
+        sw.Restart();
         ApplyIsostasy(state, deltaMa);
+        timings.DynamicsMs += sw.Elapsed.TotalMilliseconds;
 
-        var eruptions = VolcanismEngine.Tick(timeMa, deltaMa, boundaries, _hotspots, _plates, state, Stratigraphy, _rng);
-
-        foreach (var e in eruptions.Where(e => e.Intensity > 0.5))
+        sw.Restart();
+        var eruptions = VolcanismEngine.Tick(timeMa, deltaMa, boundaries, _hotspots, state, Stratigraphy, _rng);
+        foreach (var e in eruptions)
         {
+            if (e.Intensity <= 0.5) continue;
             bus.Emit("VOLCANIC_ERUPTION", new { lat = e.Lat, lon = e.Lon, intensity = e.Intensity });
             eventLog.Record(new GeoLogEntry
             {
                 TimeMa = timeMa, Type = "VOLCANIC_ERUPTION",
                 Description = $"Eruption at ({e.Lat:F1}°, {e.Lon:F1}°), intensity {e.Intensity:F2}",
                 Location = new LatLon(e.Lat, e.Lon),
+                Intensity = e.Intensity,
             });
         }
 
+        // Boundary cells, and so eruptions, scale with grid width; the planet's CO₂ output must not.
         var (co2, _) = VolcanismEngine.TotalDegassing(eruptions);
-        _atmosphere.CO2 += co2 * 1e-6;
+        _atmosphere.CO2 += co2 * 1e-6 * GridConstants.GRID_SIZE / state.GridSize;
+        timings.VolcanismMs += sw.Elapsed.TotalMilliseconds;
         return eruptions;
     }
 
-    // ── S7: GPU-accelerated boundary dynamics with CPU fallback ──────────────
+    // ── Boundary classification ────────────────────────────────────────────────
 
-    /// <summary>
-    /// Process convergent and divergent boundary cells using GPU when available,
-    /// falling back to the original CPU path.  GPU computes height/crust deltas
-    /// in parallel; CPU applies stratigraphy deformation for collision cells and
-    /// emits plate-collision events.
-    /// </summary>
-    private void ProcessBoundaryDynamics(List<BoundaryCell> boundaries, double deltaMa, double timeMa, SimulationState state)
+    private List<BoundaryCell> ClassifyBoundaries(SimulationState state, double timeMa)
     {
-        if (gpu != null)
-        {
-            try
-            {
-                ProcessBoundaryDynamicsGpu(boundaries, deltaMa, timeMa, state);
-                return;
-            }
-            catch
-            {
-                // GPU processing failed — fall back to CPU
-            }
-        }
-
-        // CPU fallback: original sequential processing
-        ProcessConvergent(boundaries, deltaMa, timeMa, state);
-        ProcessDivergent(boundaries, deltaMa, timeMa, state);
-    }
-
-    /// <summary>
-    /// GPU path: offload height/crust delta computation to the GPU, then apply
-    /// results on the CPU.  Stratigraphy deformation and event logging run on
-    /// the CPU since they involve dictionary operations and side effects.
-    /// </summary>
-    private void ProcessBoundaryDynamicsGpu(List<BoundaryCell> boundaries, double deltaMa, double timeMa, SimulationState state)
-    {
-        var result = gpu!.ProcessBoundaryDynamicsGpu(
-            boundaries, _plates,
-            state.HeightMap, state.CrustThicknessMap,
-            (float)deltaMa, (float)timeMa);
-
-        if (result.cellIndices.Length == 0) return;
-
-        // Filter to convergent+divergent once for collision event tracking
-        var filtered = boundaries
-            .Where(b => b.Type == BoundaryType.CONVERGENT || b.Type == BoundaryType.DIVERGENT)
-            .ToList();
-
-        // Apply GPU-computed deltas to state arrays
-        for (var i = 0; i < result.cellIndices.Length; i++)
-        {
-            var ci = result.cellIndices[i];
-            state.HeightMap[ci] += result.heightDelta[i];
-            state.CrustThicknessMap[ci] += result.crustDelta[i];
-
-            // Divergent: set rock type to basalt if flagged
-            if (result.setBasalt[i] == 1)
-            {
-                state.RockTypeMap[ci] = (byte)RockType.IGN_BASALT;
-                state.RockAgeMap[ci] = result.newAge[i];
-            }
-
-            // Continent-continent collision: apply stratigraphy deformation on CPU
-            // and emit collision events for high-speed boundaries
-            if (result.isCollision[i])
-            {
-                Stratigraphy.ApplyDeformation(ci, 2 * deltaMa, 0, DeformationType.FOLDED);
-
-                var b = filtered[i];
-                RecordContinentalCollision(b, deltaMa, timeMa, state);
-
-                if (b.RelativeSpeed > 2.0)
-                {
-                    bus.Emit("PLATE_COLLISION", new { plate1 = b.Plate1, plate2 = b.Plate2 });
-                    eventLog.Record(new GeoLogEntry
-                    {
-                        TimeMa = timeMa, Type = "PLATE_COLLISION",
-                        Description = $"Collision between plates {b.Plate1} and {b.Plate2}",
-                    });
-                }
-            }
-        }
-    }
-
-    // ── Boundary classification (S3: GPU with CPU fallback) ────────────────────
-
-    /// <summary>
-    /// Classify plate boundaries using GPU acceleration when available,
-    /// falling back to CPU-based <see cref="BoundaryClassifier.Classify"/>.
-    /// </summary>
-    private List<BoundaryCell> ClassifyBoundaries(ushort[] plateMap, List<PlateInfo> plates, int gridSize, double timeMa)
-    {
-        List<BoundaryCell> boundaries;
-        if (gpu != null)
-        {
-            try
-            {
-                boundaries = gpu.ClassifyBoundariesGpu(plateMap, plates, gridSize);
-            }
-            catch
-            {
-                boundaries = BoundaryClassifier.Classify(plateMap, plates, gridSize);
-            }
-        }
-        else
-        {
-            boundaries = BoundaryClassifier.Classify(plateMap, plates, gridSize);
-        }
-
+        var boundaries = BoundaryClassifier.Classify(state.PlateMap, _plates, state.GridSize);
         var mobility = GetPlateMobilityFactor(timeMa);
         if (mobility < 1.0 - 1e-9)
-        {
             foreach (var b in boundaries)
                 b.RelativeSpeed *= mobility;
-        }
-
         return boundaries;
+    }
+
+    /// <summary>Boundary cells from the latest tick (classified on demand before plates first move).</summary>
+    public IReadOnlyList<BoundaryCell> GetBoundaries()
+    {
+        if (_boundaries is { } known) return known;
+        if (_state == null) return [];
+        return _boundaries = BoundaryClassifier.Classify(_state.PlateMap, _plates.ToArray(), _state.GridSize);
     }
 
     // ── Plate advection ─────────────────────────────────────────────────────────
 
-    private static double RowToLat(int row, int gs) => Math.PI / 2.0 - (double)row / gs * Math.PI;
-    private static double ColToLon(int col, int gs) => (double)col / gs * TWO_PI - Math.PI;
+    private static double RowToLat(int row, int gs) => Math.PI / 2.0 - (row + 0.5) / gs * Math.PI;
+    private static double ColToLon(int col, int gs) => (col + 0.5) / gs * TWO_PI - Math.PI;
 
     /// <summary>
-    /// Advect all plate cells using Rodrigues' rotation formula.
-    /// Each cell is rotated around its plate's Euler pole by angle = Rate * DEG2RAD * deltaMa.
-    /// Collisions (multiple sources → one target) thicken crust and build mountains.
-    /// Gaps (no source → target) are filled with fresh oceanic crust (mid-ocean ridge material).
+    /// Add this step's rotation to each plate and move the cells once the fastest plate has
+    /// travelled at least one cell. Returns true when cells moved.
     /// </summary>
-    internal void AdvectPlates(SimulationState state, double deltaMa, double timeMa)
+    private bool AccumulateMotion(SimulationState state, double deltaMa, double timeMa)
     {
-        var totalSw = Stopwatch.StartNew();
-        var phaseSw = new Stopwatch();
+        if (_pendingAngles.Length < _plates.Count) Array.Resize(ref _pendingAngles, _plates.Count);
+        var mobility = GetPlateMobilityFactor(timeMa);
+        var furthest = 0.0;
+        for (var p = 0; p < _plates.Count; p++)
+        {
+            _pendingAngles[p] += _plates[p].AngularVelocity.Rate * mobility * DEG2RAD * deltaMa;
+            if (_plates[p].Area > 0) furthest = Math.Max(furthest, Math.Abs(_pendingAngles[p]));
+        }
+        _pendingMa += deltaMa;
+        if (furthest < TWO_PI / state.GridSize) return false;
 
+        AdvectPlates(state, _pendingAngles, _pendingMa, timeMa);
+        Array.Clear(_pendingAngles);
+        _pendingMa = 0;
+        return true;
+    }
+
+    /// <summary>
+    /// Rotate every plate about its Euler pole by <paramref name="angles"/>. Where plates overlap
+    /// one overrides the other (building mountains between continents); where none covers a cell
+    /// a rift opens and fills with fresh oceanic crust.
+    /// </summary>
+    private void AdvectPlates(SimulationState state, double[] angles, double elapsedMa, double timeMa)
+    {
+        var total = Stopwatch.StartNew();
         var gs = state.GridSize;
         var cc = state.CellCount;
 
-        // Precompute per-plate rotation parameters (Euler pole unit vector + angle).
-        phaseSw.Restart();
-        var numPlates = _plates.Count;
-        var kx = new double[numPlates];
-        var ky = new double[numPlates];
-        var kz = new double[numPlates];
-        var cosTheta = new double[numPlates];
-        var sinTheta = new double[numPlates];
+        var (jitterRow, jitterCol) = PlateAdvector.Jitter(_advectionSteps++);
+        var moved = PlateAdvector.Resolve(state, _plates, angles, jitterRow, jitterCol);
+        var src = moved.SourceOf;
+        var under = moved.OverriddenOf;
+        var resolveMs = total.Elapsed.TotalMilliseconds;
 
-        var mobility = GetPlateMobilityFactor(timeMa);
-
-        for (var p = 0; p < numPlates; p++)
+        // Effects of overlaps, measured on the crust as it was before the move.
+        var uplift = new float[cc];
+        var addedCrust = new float[cc];
+        var newSuture = new bool[cc];
+        Parallel.For(0, cc, i =>
         {
-            var av = _plates[p].AngularVelocity;
-            var poleLat = av.Lat * DEG2RAD;
-            var poleLon = av.Lon * DEG2RAD;
-            var cosPoleLat = Math.Cos(poleLat);
-            kx[p] = cosPoleLat * Math.Cos(poleLon);
-            ky[p] = cosPoleLat * Math.Sin(poleLon);
-            kz[p] = Math.Sin(poleLat);
-            var theta = av.Rate * mobility * DEG2RAD * deltaMa;
-            cosTheta[p] = Math.Cos(theta);
-            sinTheta[p] = Math.Sin(theta);
-        }
-        var precomputeMs = phaseSw.ElapsedMilliseconds;
+            if (under[i] < 0) return;
+            if (IsContinental(state, src[i]) && IsContinental(state, under[i]))
+            {
+                uplift[i] = (float)(CONTINENTAL_OVERLAP_UPLIFT_PER_MA * elapsedMa);
+                addedCrust[i] = state.CrustThicknessMap[under[i]];
+                newSuture[i] = true;
+            }
+            else if (IsContinental(state, src[i]))
+            {
+                uplift[i] = (float)(OCEANIC_OVERLAP_UPLIFT_PER_MA * elapsedMa);
+            }
+        });
 
-        // Allocate destination buffers.
-        var newHeight    = new float[cc];
-        var newCrust     = new float[cc];
-        var newRockType  = new byte[cc];
-        var newRockAge   = new float[cc];
-        var newPlateMap  = new ushort[cc];
-        var newTerraneMap = new ushort[cc];
-        var hitCount     = new int[cc]; // number of source cells that landed here
-        // Track source → destination mapping for stratigraphy remapping.
-        var stratigraphyMapping = new int[cc]; // sourceIdx → destIdx
+        // Rock and everything lying on it travels with the plate; rifts get bare new ocean floor.
+        Resample(state.HeightMap, src, GAP_FLOOR_HEIGHT);
+        Resample(state.CrustThicknessMap, src, GAP_CRUST_KM);
+        Resample(state.RockTypeMap, src, (byte)RockType.IGN_BASALT);
+        Resample(state.RockAgeMap, src, (float)timeMa);
+        Resample(state.TerraneMap, src, (ushort)0);
+        Resample(state.SutureMap, src, (byte)0);
+        Resample(state.SoilTypeMap, src, (byte)SoilOrder.NONE);
+        Resample(state.SoilDepthMap, src, 0f);
+        Resample(state.OrganicCarbonMap, src, 0f);
+        Resample(state.PlateMap, src, ushort.MaxValue);
+        AssignRiftCells(state.PlateMap, src, gs);
 
-        // Sentinel: mark all destinations as empty.
-        const float EMPTY = float.NegativeInfinity;
-        Array.Fill(newHeight, EMPTY);
-
-        // ── Phase 1: Compute destination indices ─────────────────────────────
-        // GPU: Rodrigues' rotation kernel computes destMap[srcIdx] = destIdx.
-        // CPU fallback: inline rotation loop.
-        phaseSw.Restart();
-        int[] destMap;
-        bool gpuAdvectDone = false;
-        if (gpu != null)
+        Parallel.For(0, cc, i =>
         {
-            try
-            {
-                destMap = gpu.ComputeAdvectDestinations(state.PlateMap, kx, ky, kz, cosTheta, sinTheta, gs);
-                gpuAdvectDone = true;
-            }
-            catch (Exception ex)
-            {
-                // GPU advect failed (e.g. out of memory) — fall through to CPU path
-                System.Diagnostics.Debug.WriteLine($"[TectonicEngine] GPU advect scatter failed: {ex.Message}");
-                destMap = null!;
-            }
-        }
-        else
-        {
-            destMap = null!;
-        }
+            if (uplift[i] > 0) Uplift(state, i, uplift[i]);
+            if (addedCrust[i] > 0)
+                state.CrustThicknessMap[i] += addedCrust[i]; // SpreadThickCrust shares it out
+            if (newSuture[i]) state.SutureMap[i] = 1;
+        });
+        var resampleMs = total.Elapsed.TotalMilliseconds - resolveMs;
 
-        if (!gpuAdvectDone)
-        {
-            destMap = new int[cc];
-            for (var i = 0; i < cc; i++)
-            {
-                var row = i / gs;
-                var col = i % gs;
-                var lat = RowToLat(row, gs);
-                var lon = ColToLon(col, gs);
-
-                int plateIdx = state.PlateMap[i];
-
-                var cosLat = Math.Cos(lat);
-                var sinLat = Math.Sin(lat);
-                var cosLon = Math.Cos(lon);
-                var sinLon = Math.Sin(lon);
-                var vx = cosLat * cosLon;
-                var vy = cosLat * sinLon;
-                var vz = sinLat;
-
-                var ct = cosTheta[plateIdx];
-                var st = sinTheta[plateIdx];
-                var pkx = kx[plateIdx];
-                var pky = ky[plateIdx];
-                var pkz = kz[plateIdx];
-
-                var cx = pky * vz - pkz * vy;
-                var cy = pkz * vx - pkx * vz;
-                var cz = pkx * vy - pky * vx;
-
-                var dot = pkx * vx + pky * vy + pkz * vz;
-                var oneMinusCos = 1.0 - ct;
-
-                var nx = vx * ct + cx * st + pkx * dot * oneMinusCos;
-                var ny = vy * ct + cy * st + pky * dot * oneMinusCos;
-                var nz = vz * ct + cz * st + pkz * dot * oneMinusCos;
-
-                var newLat = Math.Asin(Math.Clamp(nz, -1.0, 1.0));
-                var newLon = Math.Atan2(ny, nx);
-
-                var newRow = (int)Math.Round((Math.PI / 2.0 - newLat) / Math.PI * gs);
-                var newCol = (int)Math.Round((newLon + Math.PI) / TWO_PI * gs);
-                newRow = Math.Clamp(newRow, 0, gs - 1);
-                newCol = ((newCol % gs) + gs) % gs;
-                destMap[i] = newRow * gs + newCol;
-            }
-        }
-        var phase1Ms = phaseSw.ElapsedMilliseconds;
-
-        // ── Phase 2: Scatter + collision resolution ─────────────────────────────
-        // GPU path uses atomic operations for parallel collision resolution;
-        // CPU fallback uses the sequential loop with plate-type branching.
-        phaseSw.Restart();
-        bool gpuCollisionDone = false;
-        if (gpu != null)
-        {
-            try
-            {
-                var result = gpu.ResolveCollisionsGpu(destMap,
-                    state.HeightMap, state.CrustThicknessMap, state.RockTypeMap,
-                    state.RockAgeMap, state.PlateMap, _plates, (float)deltaMa);
-
-                Array.Copy(result.newHeight,   newHeight,   cc);
-                Array.Copy(result.newCrust,    newCrust,    cc);
-                Array.Copy(result.newRockType, newRockType, cc);
-                Array.Copy(result.newRockAge,  newRockAge,  cc);
-                Array.Copy(result.newPlateMap, newPlateMap, cc);
-                Array.Copy(result.hitCount,    hitCount,    cc);
-
-                // Build stratigraphy mapping from destMap
-                for (var i = 0; i < cc; i++)
-                    stratigraphyMapping[i] = destMap[i];
-
-                gpuCollisionDone = true;
-            }
-            catch
-            {
-                // GPU collision failed — fall through to CPU path
-            }
-        }
-
-        if (!gpuCollisionDone)
-        {
-            for (var i = 0; i < cc; i++)
-            {
-                var destIdx = destMap[i];
-                stratigraphyMapping[i] = destIdx;
-                hitCount[destIdx]++;
-
-                if (newHeight[destIdx] <= EMPTY)
-                {
-                    newHeight[destIdx]   = state.HeightMap[i];
-                    newCrust[destIdx]    = state.CrustThicknessMap[i];
-                    newRockType[destIdx] = state.RockTypeMap[i];
-                    newRockAge[destIdx]  = state.RockAgeMap[i];
-                    newPlateMap[destIdx] = state.PlateMap[i];
-                }
-                else
-                {
-                    int plateIdx = state.PlateMap[i];
-                    var srcPlate = _plates[plateIdx];
-                    var dstPlate = _plates[newPlateMap[destIdx]];
-
-                    if (!srcPlate.IsOceanic && !dstPlate.IsOceanic)
-                    {
-                        newHeight[destIdx] = Math.Max(newHeight[destIdx], state.HeightMap[i]);
-                        newHeight[destIdx] += (float)(50.0 * deltaMa);
-                        newCrust[destIdx] += state.CrustThicknessMap[i] * 0.3f;
-                    }
-                    else if (srcPlate.IsOceanic && !dstPlate.IsOceanic)
-                    {
-                        newHeight[destIdx] += (float)(10.0 * deltaMa);
-                    }
-                    else if (!srcPlate.IsOceanic && dstPlate.IsOceanic)
-                    {
-                        newHeight[destIdx]   = state.HeightMap[i];
-                        newCrust[destIdx]    = state.CrustThicknessMap[i];
-                        newRockType[destIdx] = state.RockTypeMap[i];
-                        newRockAge[destIdx]  = state.RockAgeMap[i];
-                        newPlateMap[destIdx] = state.PlateMap[i];
-                    }
-                    else
-                    {
-                        if (state.RockAgeMap[i] < newRockAge[destIdx])
-                        {
-                            newHeight[destIdx]   = state.HeightMap[i];
-                            newCrust[destIdx]    = state.CrustThicknessMap[i];
-                            newRockType[destIdx] = state.RockTypeMap[i];
-                            newRockAge[destIdx]  = state.RockAgeMap[i];
-                            newPlateMap[destIdx] = state.PlateMap[i];
-                        }
-                    }
-                }
-            }
-        }
-        var phase2Ms = phaseSw.ElapsedMilliseconds;
-        var gpuCollisionTimings = gpuCollisionDone ? gpu!.LastCollisionResolveTimings : null;
-        var gpuCollisionScatterMs = gpuCollisionTimings?.ScatterKernelMs ?? 0L;
-        var gpuCollisionApplyMs = gpuCollisionTimings?.ApplyKernelMs ?? 0L;
-
-        // Terrane provenance advects with the collision winner (same priority as plate scatter).
-        ScatterTerraneFromWinners(
-            state.TerraneMap, destMap, hitCount, newTerraneMap,
-            state.HeightMap, state.PlateMap, _plates);
-
-        // ── Phase 3: Gap fill ────────────────────────────────────────────────
-        // GPU fills the simple per-cell properties; CPU handles plate assignment
-        // via neighbor search which is irregular and not suited for GPU.
-        phaseSw.Restart();
-        bool gpuGapFillDone = false;
-        if (gpu != null)
-        {
-            try
-            {
-                gpu.FillGapCells(newHeight, newCrust, newRockType, newRockAge,
-                    hitCount, GAP_FLOOR_HEIGHT, GAP_CRUST_KM, (byte)RockType.IGN_BASALT, (float)timeMa);
-                gpuGapFillDone = true;
-            }
-            catch (Exception ex)
-            {
-                // GPU gap fill failed — fall through to CPU path
-                System.Diagnostics.Debug.WriteLine($"[TectonicEngine] GPU gap fill failed: {ex.Message}");
-            }
-        }
-
-        if (!gpuGapFillDone)
-        {
-            for (var i = 0; i < cc; i++)
-            {
-                if (hitCount[i] > 0) continue;
-                newHeight[i]   = GAP_FLOOR_HEIGHT;
-                newCrust[i]    = GAP_CRUST_KM;
-                newRockType[i] = (byte)RockType.IGN_BASALT;
-                newRockAge[i]  = (float)timeMa;
-            }
-        }
-        var phase3Ms = phaseSw.ElapsedMilliseconds;
-
-        // Plate assignment for gaps always on CPU (irregular neighbor search).
-        phaseSw.Restart();
-        for (var i = 0; i < cc; i++)
-        {
-            if (hitCount[i] > 0) continue;
-            newPlateMap[i] = FindNearestPlate(i, newPlateMap, hitCount, gs);
-        }
-        var gapAssignMs = phaseSw.ElapsedMilliseconds;
-
-        // ── Commit new buffers to state ──────────────────────────────────────
-        phaseSw.Restart();
-        Array.Copy(newHeight,   state.HeightMap,          cc);
-        Array.Copy(newCrust,    state.CrustThicknessMap,  cc);
-        Array.Copy(newRockType, state.RockTypeMap,        cc);
-        Array.Copy(newRockAge,  state.RockAgeMap,         cc);
-        Array.Copy(newPlateMap, state.PlateMap,            cc);
-        Array.Copy(newTerraneMap, state.TerraneMap,        cc);
-        // Advection scatter can reopen antimeridian cliffs; re-sync wrap columns.
-        GridSeamSync.SyncAntimeridian(state);
-        var commitMs = phaseSw.ElapsedMilliseconds;
-
-        // ── Remap stratigraphy columns ───────────────────────────────────────
-        phaseSw.Restart();
-        Stratigraphy.RemapColumns(stratigraphyMapping, cc, hitCount, timeMa);
-        var stratRemapMs = phaseSw.ElapsedMilliseconds;
-
-        var totalMs = totalSw.ElapsedMilliseconds;
+        Stratigraphy.RemapFromSources(src, timeMa);
+        var totalMs = total.Elapsed.TotalMilliseconds;
         LastAdvectionPhaseTimings = new AdvectionPhaseTimings
         {
-            PrecomputeMs = precomputeMs,
-            Phase1DestMapMs = phase1Ms,
-            Phase2ScatterCollisionMs = phase2Ms,
-            Phase3GapFillMs = phase3Ms,
-            GapPlateAssignMs = gapAssignMs,
-            CommitMs = commitMs,
-            StratigraphyRemapMs = stratRemapMs,
+            ResolveMs = resolveMs,
+            ResampleMs = resampleMs,
+            StratigraphyRemapMs = totalMs - resolveMs - resampleMs,
             TotalMs = totalMs,
-            Phase1UsedGpu = gpuAdvectDone,
-            Phase2UsedGpu = gpuCollisionDone,
-            Phase3UsedGpu = gpuGapFillDone,
-            GpuCollisionScatterMs = gpuCollisionScatterMs,
-            GpuCollisionApplyMs = gpuCollisionApplyMs,
         };
-
-        if (totalMs > 0)
+        eventLog.Record(new GeoLogEntry
         {
-            var compute = (gpuAdvectDone || gpuCollisionDone || gpuGapFillDone) ? "GPU" : "CPU";
-            eventLog.Record(new GeoLogEntry
+            TimeMa = timeMa,
+            Type = "ADVECT_PHASE_STATS",
+            Description = $"Advect={totalMs:F1}ms | resolve={resolveMs:F1}ms | resample={resampleMs:F1}ms | strat={LastAdvectionPhaseTimings.StratigraphyRemapMs:F1}ms",
+        });
+    }
+
+    private static void Resample<T>(T[] map, int[] sourceOf, T riftValue)
+    {
+        var old = (T[])map.Clone();
+        Parallel.For(0, map.Length, i => map[i] = sourceOf[i] < 0 ? riftValue : old[sourceOf[i]]);
+    }
+
+    /// <summary>
+    /// Give rift cells to the bordering plates, growing inwards one ring at a time so a rift is
+    /// shared between both sides like a spreading ridge.
+    /// </summary>
+    private static void AssignRiftCells(ushort[] plateMap, int[] sourceOf, int gs)
+    {
+        var open = new List<int>();
+        for (var i = 0; i < sourceOf.Length; i++) if (sourceOf[i] < 0) open.Add(i);
+
+        while (open.Count > 0)
+        {
+            var filled = new List<(int cell, ushort plate)>();
+            var rest = new List<int>();
+            foreach (var cell in open)
             {
-                TimeMa = timeMa,
-                Type = "ADVECT_PHASE_STATS",
-                Description =
-                    $"[{compute}] Advect={totalMs}ms | dest={phase1Ms}ms | scatter={phase2Ms}ms | gap={phase3Ms}ms | assign={gapAssignMs}ms | strat={stratRemapMs}ms",
-            });
+                var plate = ushort.MaxValue;
+                foreach (var ni in EnumerateNeighbors(cell / gs, cell % gs, gs))
+                    if (plateMap[ni] != ushort.MaxValue) { plate = plateMap[ni]; break; }
+                if (plate == ushort.MaxValue) rest.Add(cell);
+                else filled.Add((cell, plate));
+            }
+            if (filled.Count == 0) // no plate survives anywhere: fall back to plate 0
+            {
+                foreach (var cell in rest) plateMap[cell] = 0;
+                return;
+            }
+            foreach (var (cell, plate) in filled) plateMap[cell] = plate;
+            open = rest;
         }
     }
 
     /// <summary>
-    /// Scatter terrane IDs to destination cells using the same collision-winner
-    /// priority as GPU/CPU plate advection (continental over oceanic, then height).
-    /// Gap cells retain terrane 0.
+    /// Let crust above <see cref="SPREADING_CRUST_KM"/> flow into thinner neighbours. Volume is
+    /// conserved, so land lost where continents overlap returns as they widen again, and
+    /// plateaus sink back instead of staying at full height for ever.
     /// </summary>
-    private static void ScatterTerraneFromWinners(
-        ushort[] srcTerrane, int[] destMap, int[] hitCount, ushort[] newTerrane,
-        float[] srcHeight, ushort[] srcPlateMap, List<PlateInfo> plates)
-    {
-        var cc = srcTerrane.Length;
-        Array.Clear(newTerrane);
-        var winnerPriority = new long[cc];
-        Array.Fill(winnerPriority, long.MinValue);
-
-        for (var i = 0; i < cc; i++)
-        {
-            var destIdx = destMap[i];
-            if (hitCount[destIdx] == 0) continue;
-
-            var plateIdx = srcPlateMap[i];
-            var isContinental = plateIdx < plates.Count && !plates[plateIdx].IsOceanic ? 1 : 0;
-            var heightBits = BitConverter.SingleToInt32Bits(srcHeight[i]);
-            if (heightBits < 0) heightBits = ~heightBits;
-            heightBits &= 0x7FFFFFFF;
-
-            var priority = ((long)isContinental << 62) | ((long)heightBits << 31) | (uint)i;
-            if (priority > winnerPriority[destIdx])
-            {
-                winnerPriority[destIdx] = priority;
-                newTerrane[destIdx] = srcTerrane[i];
-            }
-        }
-    }
-
-    /// <summary>
-    /// Find the nearest plate for a gap cell by spiralling outward through neighbours.
-    /// </summary>
-    private static ushort FindNearestPlate(int cellIdx, ushort[] plateMap, int[] hitCount, int gs)
-    {
-        var row = cellIdx / gs;
-        var col = cellIdx % gs;
-        for (var r = 1; r <= gs / 2; r++)
-        {
-            for (var dr = -r; dr <= r; dr++)
-            {
-                for (var dc = -r; dc <= r; dc++)
-                {
-                    if (Math.Abs(dr) != r && Math.Abs(dc) != r) continue; // perimeter only
-                    var nr = row + dr;
-                    var nc = ((col + dc) % gs + gs) % gs;
-                    if (nr < 0 || nr >= gs) continue;
-                    var ni = nr * gs + nc;
-                    if (hitCount[ni] > 0) return plateMap[ni];
-                }
-            }
-        }
-        return 0;
-    }
-
-    /// <summary>Recalculate plate centers from the current plate map.</summary>
-    private void UpdatePlateCenters(SimulationState state)
+    private static void SpreadThickCrust(SimulationState state, double deltaMa)
     {
         var gs = state.GridSize;
-        var numPlates = _plates.Count;
-
-        double[] sumX, sumY, sumZ, count;
-
-        bool gpuCentersDone = false;
-        if (gpu != null)
+        var crust = state.CrustThicknessMap;
+        // A quarter of the excess per neighbour per pass at most; long steps take several passes.
+        var passes = (int)Math.Clamp(Math.Ceiling(deltaMa / CRUST_SPREADING_TIME_MA * 2), 1, 8);
+        var share = (float)(Math.Min(1, deltaMa / CRUST_SPREADING_TIME_MA / passes) / 4);
+        for (var pass = 0; pass < passes; pass++)
         {
-            try
+            var before = (float[])crust.Clone();
+            Parallel.For(0, gs, row =>
             {
-                // ── GPU path: atomic per-cell accumulation ────────────────────
-                (sumX, sumY, sumZ, count) = gpu.ComputePlateCenterSums(state.PlateMap, gs, numPlates);
-                gpuCentersDone = true;
-            }
-            catch (Exception ex)
-            {
-                // GPU plate centers failed — fall through to CPU path
-                System.Diagnostics.Debug.WriteLine($"[TectonicEngine] GPU plate centers failed: {ex.Message}");
-                sumX = sumY = sumZ = count = null!;
-            }
-        }
-        else
-        {
-            sumX = sumY = sumZ = count = null!;
-        }
-
-        if (!gpuCentersDone)
-        {
-            // ── CPU fallback ──────────────────────────────────────────────
-            sumX  = new double[numPlates];
-            sumY  = new double[numPlates];
-            sumZ  = new double[numPlates];
-            count = new double[numPlates];
-
-            for (var row = 0; row < gs; row++)
-            {
-                var lat = RowToLat(row, gs);
-                var cosLat = Math.Cos(lat);
-                var sinLat = Math.Sin(lat);
                 for (var col = 0; col < gs; col++)
                 {
-                    var lon = ColToLon(col, gs);
-                    int p = state.PlateMap[row * gs + col];
-                    if (p >= numPlates) continue;
-                    sumX[p] += cosLat * Math.Cos(lon);
-                    sumY[p] += cosLat * Math.Sin(lon);
-                    sumZ[p] += sinLat;
-                    count[p]++;
+                    var i = row * gs + col;
+                    float here = before[i], change = 0;
+                    if (row > 0) change += Flow(here, before[i - gs]);
+                    if (row < gs - 1) change += Flow(here, before[i + gs]);
+                    change += Flow(here, before[row * gs + (col - 1 + gs) % gs]);
+                    change += Flow(here, before[row * gs + (col + 1) % gs]);
+                    if (change != 0) crust[i] = here + change;
                 }
-            }
+            });
         }
 
-        for (var p = 0; p < numPlates; p++)
-        {
-            if (count[p] == 0) continue;
-            var mx = sumX[p] / count[p];
-            var my = sumY[p] / count[p];
-            var mz = sumZ[p] / count[p];
-            var r = Math.Sqrt(mx * mx + my * my + mz * mz);
-            if (r < 1e-12) continue;
-            _plates[p].CenterLat = Math.Asin(Math.Clamp(mz / r, -1, 1)) / DEG2RAD;
-            _plates[p].CenterLon = Math.Atan2(my, mx) / DEG2RAD;
-            _plates[p].Area = count[p] / state.CellCount;
-        }
+        // Roots deeper than this turn dense and founder into the mantle.
+        Parallel.For(0, crust.Length, i => crust[i] = Math.Min(crust[i], MAX_CRUST_KM));
+
+        // Net gain from one neighbour: excess runs from the thicker side to the thinner.
+        float Flow(float here, float there)
+            => share * (Math.Max(0, there - SPREADING_CRUST_KM) - Math.Max(0, here - SPREADING_CRUST_KM));
     }
+
+    /// <summary>Raise terrain, tapering off towards <see cref="MAX_MOUNTAIN_HEIGHT_M"/>.</summary>
+    private static void Uplift(SimulationState state, int cell, double metres)
+    {
+        var h = state.HeightMap[cell];
+        var room = Math.Clamp(1 - h / MAX_MOUNTAIN_HEIGHT_M, 0, 1);
+        state.HeightMap[cell] = Math.Max(h, Math.Min(MAX_MOUNTAIN_HEIGHT_M, h + (float)(metres * room)));
+    }
+
+    /// <summary>
+    /// Refresh plate centres, areas and continental/oceanic class from the maps, weighting each
+    /// cell by its true area so polar rows do not dominate.
+    /// </summary>
+    private void UpdatePlateProperties(SimulationState state)
+        => PlateProperties.Update(state, _plates);
+
+    // ── Boundary processes ──────────────────────────────────────────────────────
 
     private void ProcessConvergent(List<BoundaryCell> boundaries, double deltaMa, double timeMa, SimulationState state)
     {
-        foreach (var b in boundaries.Where(b => b.Type == BoundaryType.CONVERGENT))
+        HashSet<(int, int)>? colliding = null;
+        foreach (var b in boundaries)
         {
-            var p1 = _plates[b.Plate1];
-            var p2 = _plates[b.Plate2];
-            if (!p1.IsOceanic && !p2.IsOceanic)
-                ApplyCollision(b, deltaMa, timeMa, state);
-            else
-                ApplySubduction(b.CellIndex, deltaMa, state);
+            if (b.Type != BoundaryType.CONVERGENT) continue;
+            var ci = b.CellIndex;
+            var bothContinental = IsContinental(state, ci)
+                && b.NeighborIndex >= 0 && IsContinental(state, b.NeighborIndex);
+
+            if (bothContinental)
+            {
+                Uplift(state, ci, COLLISION_UPLIFT_PER_MA * deltaMa * b.RelativeSpeed);
+                // Crust thickens where the plates overlap (see AdvectPlates), so none is added here.
+                state.SutureMap[ci] = 1;
+                Stratigraphy.ApplyDeformation(ci, 2 * deltaMa, 0, DeformationType.FOLDED);
+            }
+            else if (!WeldPinchedGap(b, state))
+            {
+                if (IsSubducting(state, b))
+                {
+                    state.HeightMap[ci] = Math.Max(MIN_TRENCH_DEPTH_M, state.HeightMap[ci] - (float)(50 * deltaMa));
+                    state.CrustThicknessMap[ci] = Math.Max(3, state.CrustThicknessMap[ci] - (float)(0.5 * deltaMa));
+                }
+                else if (state.CrustThicknessMap[ci] < MATURE_ARC_CRUST_KM)
+                {
+                    // Melt above the sinking slab builds new crust, replacing what subduction recycles.
+                    state.CrustThicknessMap[ci] = Math.Min(MATURE_ARC_CRUST_KM,
+                        state.CrustThicknessMap[ci] + (float)(ARC_GROWTH_KM_PER_MA * deltaMa * b.RelativeSpeed));
+                    if (IsContinental(state, ci) && state.RockTypeMap[ci] == (byte)RockType.IGN_BASALT)
+                        state.RockTypeMap[ci] = (byte)RockType.IGN_ANDESITE;
+                }
+                continue;
+            }
+
+            // Many cells share one collision: advance its clock once per step, not once per cell.
+            var pair = (Math.Min(b.Plate1, b.Plate2), Math.Max(b.Plate1, b.Plate2));
+            if ((colliding ??= []).Add(pair)) RecordCollision(b, state, timeMa);
+        }
+
+        // Only sustained contact leads to a merger: pairs that have parted lose the time they built up.
+        foreach (var key in _collisionDurations.Keys.ToList())
+        {
+            if (colliding != null && colliding.Contains(((int)(key >> 32), (int)(key & 0xFFFFFFFF)))) continue;
+            var left = _collisionDurations[key] - deltaMa;
+            if (left > 0) _collisionDurations[key] = left;
+            else _collisionDurations.Remove(key);
+        }
+
+        if (colliding == null) return;
+        foreach (var (p1, p2) in colliding)
+        {
+            var key = MakePlatePairKey(p1, p2);
+            var duration = _collisionDurations.GetValueOrDefault(key) + deltaMa;
+            _collisionDurations[key] = duration;
+            BrakeCollision(p1, p2, deltaMa);
+            if (duration >= COLLISION_MERGE_THRESHOLD_MA) TryMergeCollidingPlates(p1, p2, state, timeMa);
         }
     }
 
-    private static void ApplySubduction(int ci, double deltaMa, SimulationState state)
+    /// <summary>
+    /// BF-2: turn a one-cell strip of ocean squeezed between two closing continents into land, so
+    /// their terrain joins. Returns true when the cell was welded.
+    /// </summary>
+    private static bool WeldPinchedGap(BoundaryCell b, SimulationState state)
     {
-        state.HeightMap[ci] += (float)(-50 * deltaMa);
-        state.CrustThicknessMap[ci] = Math.Max(3, state.CrustThicknessMap[ci] - (float)(0.5 * deltaMa));
+        if (!IsPinched(b.CellIndex, b.Plate1, b.Plate2, state, out var terrane)) return false;
+        Weld(b.CellIndex, terrane, state);
+        return true;
     }
 
-    private void ApplyCollision(BoundaryCell b, double deltaMa, double timeMa, SimulationState state)
+    /// <summary>Log a collision when two continents first meet, rather than for every cell and step.</summary>
+    private void RecordCollision(BoundaryCell b, SimulationState state, double timeMa)
     {
-        var ci = b.CellIndex;
-        state.CrustThicknessMap[ci] += (float)(2 * deltaMa * b.RelativeSpeed);
-        // BF-2: stronger boundary uplift so colliding margins rise above sea level faster.
-        state.HeightMap[ci] += (float)(160 * deltaMa * b.RelativeSpeed);
-        Stratigraphy.ApplyDeformation(ci, 2 * deltaMa, 0, DeformationType.FOLDED);
-        RecordContinentalCollision(b, deltaMa, timeMa, state);
+        if (_collisionDurations.ContainsKey(MakePlatePairKey(b.Plate1, b.Plate2))) return;
 
-        if (!(b.RelativeSpeed > 2.0)) return;
+        var (lat, lon) = CellToLatLon(b.CellIndex, state.GridSize);
+        eventLog.Record(new GeoLogEntry
+        {
+            TimeMa = timeMa,
+            Type = "SUTURE_FORMATION",
+            Description = $"Suture forming between plates {b.Plate1} and {b.Plate2}",
+            Location = new LatLon(lat, lon),
+        });
         bus.Emit("PLATE_COLLISION", new { plate1 = b.Plate1, plate2 = b.Plate2 });
         eventLog.Record(new GeoLogEntry
         {
             TimeMa = timeMa, Type = "PLATE_COLLISION",
             Description = $"Collision between plates {b.Plate1} and {b.Plate2}",
+            Location = new LatLon(lat, lon),
         });
+    }
+
+    private static void ProcessDivergent(List<BoundaryCell> boundaries, double deltaMa, double timeMa, SimulationState state)
+    {
+        foreach (var b in boundaries)
+        {
+            if (b.Type != BoundaryType.DIVERGENT) continue;
+            var thinning = 0.3 * deltaMa * b.RelativeSpeed;
+            state.CrustThicknessMap[b.CellIndex] = Math.Max(3, state.CrustThicknessMap[b.CellIndex] - (float)thinning);
+            if (!(state.CrustThicknessMap[b.CellIndex] < 10)) continue;
+            state.RockTypeMap[b.CellIndex] = (byte)RockType.IGN_BASALT;
+            state.RockAgeMap[b.CellIndex] = (float)timeMa;
+        }
     }
 
     /// <summary>
@@ -882,8 +679,20 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     private void MaybeApplyOnsetCrustTransition(SimulationState state, double timeMa)
     {
         if (_onsetCrustTransitionApplied) return;
-        PlanetGenerator.ApplyPlateTectonicsOnsetTransition(state, _plates, seed);
+        var wasContinental = new bool[state.CellCount];
+        for (var i = 0; i < wasContinental.Length; i++) wasContinental[i] = IsContinental(state, i);
+
+        PlanetGenerator.ApplyPlateTectonicsOnsetTransition(state, _plates, seed, timeMa);
         _onsetCrustTransitionApplied = true;
+
+        // Columns must describe the crust that is now there.
+        for (var i = 0; i < wasContinental.Length; i++)
+        {
+            var continental = IsContinental(state, i);
+            if (continental != wasContinental[i])
+                Stratigraphy.InitializeBasement(i, !continental, timeMa);
+        }
+
         eventLog.Record(new GeoLogEntry
         {
             TimeMa = timeMa,
@@ -891,150 +700,6 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
             Description = "Plate tectonics onset: repartitioned crust into plate-interior continental terranes",
         });
         bus.Emit("PLATE_TECTONICS_ONSET", new { timeMa });
-    }
-
-    /// <summary>
-    /// BF-2: widen cont-cont collision uplift and fill thin ocean gaps so elevation
-    /// flood-fill can merge colliding continental blocks (plate-ID merge alone does not).
-    /// </summary>
-    private void WeldConvergentContinentalMargins(
-        List<BoundaryCell> boundaries, double deltaMa, SimulationState state)
-    {
-        if (boundaries.Count == 0 || deltaMa <= 0) return;
-
-        var gs = state.GridSize;
-        var height = state.HeightMap;
-        var crust = state.CrustThicknessMap;
-        var continentalPairs = new HashSet<long>();
-
-        foreach (var b in boundaries)
-        {
-            if (b.Plate1 >= _plates.Count || b.Plate2 >= _plates.Count) continue;
-            if (_plates[b.Plate1].IsOceanic || _plates[b.Plate2].IsOceanic) continue;
-
-            continentalPairs.Add(MakePlatePairKey(b.Plate1, b.Plate2));
-
-            if (b.Type != BoundaryType.CONVERGENT) continue;
-
-            var ci = b.CellIndex;
-            height[ci] += (float)(COLLISION_WELD_UPLIFT_PER_MA * deltaMa * Math.Max(0.5, b.RelativeSpeed));
-            crust[ci] = Math.Max(crust[ci], COLLISION_WELD_BRIDGE_CRUST_KM);
-            if (height[ci] < COLLISION_WELD_BRIDGE_HEIGHT_M)
-                height[ci] = COLLISION_WELD_BRIDGE_HEIGHT_M;
-            state.RockTypeMap[ci] = (byte)RockType.IGN_GRANITE;
-            state.SutureMap[ci] = 1;
-
-            RaiseOceanNeighborsIfPinched(ci, b.Plate1, b.Plate2, state);
-        }
-
-        // Fill ocean cells pinched between land of any contacting continental plate pair,
-        // including transform contacts that still juxtapose two continents.
-        if (continentalPairs.Count == 0) return;
-        for (var i = 0; i < state.CellCount; i++)
-        {
-            if (height[i] > 0) continue;
-            var row = i / gs;
-            var col = i % gs;
-            int? landPlateA = null;
-            int? landPlateB = null;
-            foreach (var ni in EnumerateNeighbors(row, col, gs))
-            {
-                if (height[ni] <= 0) continue;
-                var p = state.PlateMap[ni];
-                if (_plates[p].IsOceanic) continue;
-                if (landPlateA is null) landPlateA = p;
-                else if (p != landPlateA) { landPlateB = p; break; }
-            }
-            if (landPlateA is null || landPlateB is null) continue;
-            if (!continentalPairs.Contains(MakePlatePairKey(landPlateA.Value, landPlateB.Value)))
-                continue;
-
-            height[i] = Math.Max(height[i], COLLISION_WELD_BRIDGE_HEIGHT_M);
-            crust[i] = Math.Max(crust[i], COLLISION_WELD_BRIDGE_CRUST_KM);
-            state.RockTypeMap[i] = (byte)RockType.IGN_GRANITE;
-            state.SutureMap[i] = 1;
-        }
-    }
-
-    private void RaiseOceanNeighborsIfPinched(int cell, int plate1, int plate2, SimulationState state)
-    {
-        var gs = state.GridSize;
-        var row = cell / gs;
-        var col = cell % gs;
-        foreach (var ni in EnumerateNeighbors(row, col, gs))
-        {
-            if (state.HeightMap[ni] > 0) continue;
-            if (!OceanGapTouchesBothPlates(ni, plate1, plate2, state)) continue;
-
-            state.HeightMap[ni] = Math.Max(state.HeightMap[ni], COLLISION_WELD_BRIDGE_HEIGHT_M);
-            state.CrustThicknessMap[ni] = Math.Max(state.CrustThicknessMap[ni], COLLISION_WELD_BRIDGE_CRUST_KM);
-            state.RockTypeMap[ni] = (byte)RockType.IGN_GRANITE;
-            state.SutureMap[ni] = 1;
-
-            if (state.TerraneMap[ni] != 0) continue;
-            var nRow = ni / gs;
-            var nCol = ni % gs;
-            foreach (var n2 in EnumerateNeighbors(nRow, nCol, gs))
-            {
-                if (state.TerraneMap[n2] == 0 || state.HeightMap[n2] <= 0) continue;
-                state.TerraneMap[ni] = state.TerraneMap[n2];
-                break;
-            }
-        }
-    }
-
-    private static bool OceanGapTouchesBothPlates(
-        int oceanCell, int plate1, int plate2, SimulationState state)
-    {
-        var gs = state.GridSize;
-        var row = oceanCell / gs;
-        var col = oceanCell % gs;
-        var touchesP1Land = false;
-        var touchesP2Land = false;
-
-        foreach (var ni in EnumerateNeighbors(row, col, gs))
-        {
-            if (state.HeightMap[ni] <= 0) continue;
-            var p = state.PlateMap[ni];
-            if (p == plate1) touchesP1Land = true;
-            if (p == plate2) touchesP2Land = true;
-        }
-
-        return touchesP1Land && touchesP2Land;
-    }
-
-    private static IEnumerable<int> EnumerateNeighbors(int row, int col, int gs)
-    {
-        if (row > 0) yield return (row - 1) * gs + col;
-        if (row < gs - 1) yield return (row + 1) * gs + col;
-        yield return row * gs + (col - 1 + gs) % gs;
-        yield return row * gs + (col + 1) % gs;
-    }
-
-    /// <summary>
-    /// Mark suture cells at a continental collision boundary, log formation, and
-    /// optionally merge plate IDs after prolonged collision. Terrane provenance is preserved.
-    /// </summary>
-    private void RecordContinentalCollision(BoundaryCell b, double deltaMa, double timeMa, SimulationState state)
-    {
-        state.SutureMap[b.CellIndex] = 1;
-
-        var (lat, lon) = CellToLatLon(b.CellIndex, state.GridSize);
-        eventLog.Record(new GeoLogEntry
-        {
-            TimeMa = timeMa,
-            Type = "SUTURE_FORMATION",
-            Description = $"Suture forming at cell {b.CellIndex} between plates {b.Plate1} and {b.Plate2}",
-            Location = new LatLon(lat, lon),
-        });
-
-        var key = MakePlatePairKey(b.Plate1, b.Plate2);
-        _collisionDurations.TryGetValue(key, out var duration);
-        duration += deltaMa;
-        _collisionDurations[key] = duration;
-
-        if (duration >= COLLISION_MERGE_THRESHOLD_MA)
-            TryMergeCollidingPlates(b.Plate1, b.Plate2, state, timeMa);
     }
 
     private static long MakePlatePairKey(int plate1, int plate2)
@@ -1046,9 +711,6 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
 
     private void TryMergeCollidingPlates(int plate1, int plate2, SimulationState state, double timeMa)
     {
-        if (plate1 == plate2) return;
-        if (plate1 >= _plates.Count || plate2 >= _plates.Count) return;
-
         var cc = state.CellCount;
         var plateMap = state.PlateMap;
         var count1 = 0;
@@ -1064,15 +726,14 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         var winner = count1 >= count2 ? plate1 : plate2;
         var loser = winner == plate1 ? plate2 : plate1;
 
+        WeldGapsBetween(winner, loser, state);
         for (var i = 0; i < cc; i++)
         {
             if (plateMap[i] == loser)
                 plateMap[i] = (ushort)winner;
         }
 
-        _plates[loser].Area = 0;
-        _collisionDurations.Remove(MakePlatePairKey(plate1, plate2));
-        WeldMergedPlateContinentalGaps(winner, state);
+        RetirePlate(loser);
 
         eventLog.Record(new GeoLogEntry
         {
@@ -1083,71 +744,94 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         bus.Emit("PLATE_MERGE", new { winnerPlate = winner, absorbedPlate = loser });
     }
 
-    /// <summary>
-    /// After plate-ID merge, fill ocean cells on the winner plate that are pinched
-    /// between two land neighbors so the merged continents become one elevation component.
-    /// </summary>
-    private static void WeldMergedPlateContinentalGaps(int winnerPlate, SimulationState state)
+    /// <summary>Mark a plate as gone and forget its unfinished collisions and motion.</summary>
+    private void RetirePlate(int plate)
     {
-        var gs = state.GridSize;
-        var height = state.HeightMap;
-        var plateMap = state.PlateMap;
+        _plates[plate].Area = 0;
+        if (plate < _pendingAngles.Length) _pendingAngles[plate] = 0;
+        foreach (var key in _collisionDurations.Keys.ToList())
+            if ((int)(key >> 32) == plate || (int)(key & 0xFFFFFFFF) == plate)
+                _collisionDurations.Remove(key);
+    }
 
+    /// <summary>
+    /// Close the last ocean cells pinched between two merging continents so their land joins up.
+    /// Works from the terrain as it was, so a filled cell never causes its neighbours to fill:
+    /// open seas on the merged plate stay seas.
+    /// </summary>
+    private static void WeldGapsBetween(int plate1, int plate2, SimulationState state)
+    {
+        var pinched = new List<(int cell, ushort terrane)>();
         for (var i = 0; i < state.CellCount; i++)
+            if ((state.PlateMap[i] == plate1 || state.PlateMap[i] == plate2)
+                && IsPinched(i, plate1, plate2, state, out var terrane))
+                pinched.Add((i, terrane));
+        foreach (var (cell, terrane) in pinched) Weld(cell, terrane, state);
+    }
+
+    /// <summary>True for an ocean cell touching continental land of both plates.</summary>
+    private static bool IsPinched(int ci, int plate1, int plate2, SimulationState state, out ushort terrane)
+    {
+        terrane = 0;
+        if (state.HeightMap[ci] > 0) return false;
+        var gs = state.GridSize;
+        bool land1 = false, land2 = false;
+        foreach (var ni in EnumerateNeighbors(ci / gs, ci % gs, gs))
         {
-            if (plateMap[i] != winnerPlate || height[i] > 0) continue;
-
-            var row = i / gs;
-            var col = i % gs;
-            var landNeighbors = 0;
-            foreach (var ni in EnumerateNeighbors(row, col, gs))
-            {
-                if (plateMap[ni] == winnerPlate && height[ni] > 0)
-                    landNeighbors++;
-            }
-
-            if (landNeighbors < 2) continue;
-
-            height[i] = COLLISION_WELD_BRIDGE_HEIGHT_M;
-            state.CrustThicknessMap[i] = Math.Max(state.CrustThicknessMap[i], COLLISION_WELD_BRIDGE_CRUST_KM);
-            state.RockTypeMap[i] = (byte)RockType.IGN_GRANITE;
-            state.SutureMap[i] = 1;
+            if (state.HeightMap[ni] <= 0 || !IsContinental(state, ni)) continue;
+            land1 |= state.PlateMap[ni] == plate1;
+            land2 |= state.PlateMap[ni] == plate2;
+            if (terrane == 0) terrane = state.TerraneMap[ni];
         }
+        return land1 && land2;
+    }
+
+    /// <summary>
+    /// Turn a pinched cell into land with crust squeezed out of the continents either side, so
+    /// welding joins them without creating crust.
+    /// </summary>
+    private static void Weld(int ci, ushort terrane, SimulationState state)
+    {
+        var crust = state.CrustThicknessMap;
+        var gs = state.GridSize;
+        var needed = COLLISION_WELD_BRIDGE_CRUST_KM - crust[ci];
+        if (needed > 0)
+        {
+            var donors = EnumerateNeighbors(ci / gs, ci % gs, gs)
+                .Where(ni => state.HeightMap[ni] > 0 && IsContinental(state, ni)).ToList();
+            foreach (var ni in donors)
+                crust[ni] = Math.Max(PlateAdvector.ContinentalCrustKm, crust[ni] - needed / donors.Count);
+            crust[ci] = COLLISION_WELD_BRIDGE_CRUST_KM;
+        }
+        state.HeightMap[ci] = COLLISION_WELD_BRIDGE_HEIGHT_M;
+        state.RockTypeMap[ci] = (byte)RockType.IGN_GRANITE;
+        state.SutureMap[ci] = 1;
+        if (state.TerraneMap[ci] == 0) state.TerraneMap[ci] = terrane;
     }
 
     private static (double lat, double lon) CellToLatLon(int ci, int gs)
-    {
-        var row = ci / gs;
-        var col = ci % gs;
-        var lat = 90.0 - (double)row / gs * 180.0;
-        var lon = (double)col / gs * 360.0 - 180.0;
-        return (lat, lon);
-    }
+        => (RowToLat(ci / gs, gs) / DEG2RAD, ColToLon(ci % gs, gs) / DEG2RAD);
 
-    private static void ProcessDivergent(List<BoundaryCell> boundaries, double deltaMa, double timeMa, SimulationState state)
+    private static IEnumerable<int> EnumerateNeighbors(int row, int col, int gs)
     {
-        foreach (var b in boundaries.Where(b => b.Type == BoundaryType.DIVERGENT))
-        {
-            var thinning = 0.3 * deltaMa * b.RelativeSpeed;
-            state.CrustThicknessMap[b.CellIndex] = Math.Max(3, state.CrustThicknessMap[b.CellIndex] - (float)thinning);
-            if (!(state.CrustThicknessMap[b.CellIndex] < 10)) continue;
-            state.RockTypeMap[b.CellIndex] = (byte)RockType.IGN_BASALT;
-            state.RockAgeMap[b.CellIndex] = (float)timeMa;
-        }
+        if (row > 0) yield return (row - 1) * gs + col;
+        if (row < gs - 1) yield return (row + 1) * gs + col;
+        yield return row * gs + (col - 1 + gs) % gs;
+        yield return row * gs + (col + 1) % gs;
     }
 
     /// <summary>
     /// Apply isostatic equilibrium adjustment to height.
     /// When a <see cref="GpuComputeService"/> is available the ILGPU kernel is used (GPU or
     /// multi-threaded CPU via ILGPU).  Otherwise falls back to SIMD + Parallel.For.
-    /// Equilibrium: eq = crust * 1000 * (1 − ISOSTATIC_RATIO) − 4500
+    /// Equilibrium: eq = crust * 1000 * (1 − ISOSTATIC_RATIO) + ISOSTATIC_DATUM_M
     /// height_new  = height * (1 − relax) + eq * relax
     /// </summary>
     private void ApplyIsostasy(SimulationState state, double deltaMa)
     {
         var relaxF  = (float)Math.Min(1, 0.1 * deltaMa);
         var factor  = (float)(1000.0 * (1 - ISOSTATIC_RATIO));
-        const float offset = -4500f;
+        const float offset = ISOSTATIC_DATUM_M;
 
         if (gpu != null)
         {
@@ -1193,7 +877,7 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
                 var relax = (double)relaxF;
                 for (var i = start; i < end; i++)
                 {
-                    var eq = crust[i] * 1000.0 * (1 - ISOSTATIC_RATIO) - 4500;
+                    var eq = EquilibriumHeight(crust[i]);
                     height[i] += (float)((eq - height[i]) * relax);
                 }
             }
@@ -1203,161 +887,53 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     // ── Plate consolidation: remove lattice-like fragmentation ─────────────────
 
     /// <summary>
-    /// After advection, isolated cells or small clusters of a plate can end up
-    /// deep inside another plate's territory.  This creates an unrealistic
-    /// lattice pattern and exponentially increases boundary count.
-    /// 
-    /// This method identifies connected components for each plate via flood-fill,
-    /// keeps only the largest component as the "real" plate body, and reassigns
-    /// all smaller fragments to the dominant neighboring plate.
+    /// Give small detached pieces of a plate to whichever plate borders them most, so plates stay
+    /// in one body. Pieces above <see cref="MIN_FRAGMENT_FRACTION"/> of the grid are kept.
     /// </summary>
     internal void ConsolidatePlateFragments(SimulationState state)
     {
         var gs = state.GridSize;
         var cc = state.CellCount;
         var plateMap = state.PlateMap;
-
-        // componentId[cell] = unique component ID assigned by flood-fill
-        var componentId = new int[cc];
-        Array.Fill(componentId, -1);
-
-        // Track component info: componentId → (plateId, cellCount)
-        var componentPlate = new List<int>();  // componentId → plateId
-        var componentSize = new List<int>();   // componentId → cell count
-        var nextComponent = 0;
-
-        // Flood-fill to identify connected components
-        var queue = new Queue<int>();
-        var neighbors = new int[4];
-        for (var i = 0; i < cc; i++)
-        {
-            if (componentId[i] >= 0) continue;
-
-            int plateId = plateMap[i];
-            int compId = nextComponent++;
-            componentPlate.Add(plateId);
-            componentSize.Add(0);
-
-            queue.Enqueue(i);
-            componentId[i] = compId;
-
-            while (queue.Count > 0)
-            {
-                var cell = queue.Dequeue();
-                componentSize[compId]++;
-
-                var row = cell / gs;
-                var col = cell % gs;
-                // Check 4 neighbors (up, down, left-wrap, right-wrap)
-                var nCount = 0;
-                if (row > 0) neighbors[nCount++] = (row - 1) * gs + col;
-                if (row < gs - 1) neighbors[nCount++] = (row + 1) * gs + col;
-                neighbors[nCount++] = row * gs + ((col - 1 + gs) % gs);
-                neighbors[nCount++] = row * gs + ((col + 1) % gs);
-
-                for (var n = 0; n < nCount; n++)
-                {
-                    var ni = neighbors[n];
-                    if (componentId[ni] < 0 && plateMap[ni] == plateId)
-                    {
-                        componentId[ni] = compId;
-                        queue.Enqueue(ni);
-                    }
-                }
-            }
-        }
-
-        // For each plate, find the largest connected component
-        var numPlates = _plates.Count;
-        var largestComponent = new int[numPlates]; // plateId → componentId of largest
-        var largestSize = new int[numPlates];
-
-        for (var c = 0; c < nextComponent; c++)
-        {
-            var pid = componentPlate[c];
-            if (pid < numPlates && componentSize[c] > largestSize[pid])
-            {
-                largestSize[pid] = componentSize[c];
-                largestComponent[pid] = c;
-            }
-        }
-
-        // Determine minimum fragment size threshold.
-        // Fragments smaller than this are reassigned to the neighboring plate.
-        // Use Math.Max(2,...) so even on small grids, isolated cells are cleaned up.
         var minFragmentSize = Math.Max(2, (int)(cc * MIN_FRAGMENT_FRACTION));
 
-        // Reassign cells in small fragments to the dominant neighboring plate.
-        // A fragment is reassigned if:
-        // 1) It is NOT the largest component of its plate AND is below the size threshold, OR
-        // 2) Even the largest component of its plate is below the threshold (entire plate is too small)
-        for (var i = 0; i < cc; i++)
+        var visited = new bool[cc];
+        var cells = new List<int>();
+        var borderCounts = new Dictionary<ushort, int>();
+        for (var start = 0; start < cc; start++)
         {
-            var compId = componentId[i];
-            var pid = componentPlate[compId];
-            if (pid >= numPlates) continue;
-
-            var isLargest = compId == largestComponent[pid];
-            var tooSmall = componentSize[compId] < minFragmentSize;
-
-            // Keep if this is the largest component AND it's big enough
-            if (isLargest && !tooSmall) continue;
-            // Keep non-largest fragments if they're still big enough
-            if (!isLargest && !tooSmall) continue;
-
-            // Find the dominant neighbor plate (different from current plate)
-            var row = i / gs;
-            var col = i % gs;
-            var neighborPlate = FindDominantNeighborPlate(row, col, gs, plateMap, (ushort)pid);
-            if (neighborPlate >= 0)
+            if (visited[start]) continue;
+            var plate = plateMap[start];
+            cells.Clear();
+            borderCounts.Clear();
+            cells.Add(start);
+            visited[start] = true;
+            for (var head = 0; head < cells.Count; head++)
             {
-                plateMap[i] = (ushort)neighborPlate;
+                int cell = cells[head], row = cell / gs, col = cell % gs;
+                if (row > 0) Visit(cell - gs);
+                if (row < gs - 1) Visit(cell + gs);
+                Visit(row * gs + (col - 1 + gs) % gs);
+                Visit(row * gs + (col + 1) % gs);
             }
-        }
-    }
+            if (cells.Count >= minFragmentSize || borderCounts.Count == 0) continue;
 
-    /// <summary>
-    /// Find the most common plate among neighbors that differs from the given plate.
-    /// Uses a 3×3 neighborhood (8-connected + center excluded).
-    /// </summary>
-    private static int FindDominantNeighborPlate(int row, int col, int gs, ushort[] plateMap, ushort excludePlate)
-    {
-        // Count neighbor plates in a small window
-        Span<int> counts = stackalloc int[32]; // up to 32 plates; overflow handled below
-        counts.Clear();
-        var maxPlateId = counts.Length - 1;
-        var bestPlate = -1;
-        var bestCount = 0;
+            var target = borderCounts.MaxBy(kv => (kv.Value, -kv.Key)).Key;
+            foreach (var cell in cells) plateMap[cell] = target;
 
-        for (var dr = -1; dr <= 1; dr++)
-        {
-            var nr = row + dr;
-            if (nr < 0 || nr >= gs) continue;
-            for (var dc = -1; dc <= 1; dc++)
+            void Visit(int ni)
             {
-                if (dr == 0 && dc == 0) continue;
-                var nc = ((col + dc) % gs + gs) % gs;
-                var ni = nr * gs + nc;
-                int p = plateMap[ni];
-                if (p == excludePlate) continue;
-
-                if (p <= maxPlateId)
+                if (plateMap[ni] != plate)
                 {
-                    counts[p]++;
-                    if (counts[p] > bestCount)
-                    {
-                        bestCount = counts[p];
-                        bestPlate = p;
-                    }
+                    borderCounts[plateMap[ni]] = borderCounts.GetValueOrDefault(plateMap[ni]) + 1;
                 }
-                else if (bestPlate < 0)
+                else if (!visited[ni])
                 {
-                    bestPlate = p;
+                    visited[ni] = true;
+                    cells.Add(ni);
                 }
             }
         }
-
-        return bestPlate;
     }
 
     // ── Plate lifecycle management ──────────────────────────────────────────────
@@ -1374,6 +950,139 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         AbsorbTinyPlates(state, timeMa);
         NucleateRiftPlates(state, timeMa);
     }
+
+    /// <summary>
+    /// Index for a new plate: the end of the list, or once that holds <see cref="MAX_PLATES"/> the
+    /// slot of a plate that no longer exists. −1 when all of them are alive.
+    /// </summary>
+    private int FindFreePlateSlot(SimulationState state)
+    {
+        if (_plates.Count < MAX_PLATES) return _plates.Count;
+        var alive = new bool[_plates.Count];
+        foreach (var p in state.PlateMap) if (p < alive.Length) alive[p] = true;
+        return Array.IndexOf(alive, false);
+    }
+
+    /// <summary>Install a plate at its <see cref="PlateInfo.Id"/>, reusing a retired slot if there is one.</summary>
+    private void PlacePlate(PlateInfo plate)
+    {
+        if (plate.Id < _plates.Count)
+        {
+            RetirePlate(plate.Id);
+            _plates[plate.Id] = plate;
+        }
+        else
+        {
+            _plates.Add(plate);
+        }
+        if (_pendingAngles.Length < _plates.Count) Array.Resize(ref _pendingAngles, _plates.Count);
+        _pendingAngles[plate.Id] = 0;
+    }
+
+    /// <summary>An Euler pole drawn evenly over the sphere (degrees) with a rate in °/Ma.</summary>
+    internal static AngularVelocity RandomEulerPole(Xoshiro256ss rng, double minRate, double maxRate) => new()
+    {
+        Lat = Math.Asin(rng.NextFloat(-1, 1)) / DEG2RAD,
+        Lon = rng.NextFloat(-180, 180),
+        Rate = rng.NextFloat(minRate, maxRate),
+    };
+
+    /// <summary>
+    /// Collisions only ever reduce the number of plates, so without rifting the planet would end
+    /// up as one immobile plate. When fewer than two thirds of the original plates remain, split the
+    /// largest along a great circle through its centre and send the halves apart.
+    /// </summary>
+    private void MaybeBreakUpSupercontinent(SimulationState state, double timeMa)
+    {
+        if (_initialPlateCount < 6 || timeMa - _lastBreakupMa < MIN_BREAKUP_INTERVAL_MA) return;
+        PlateProperties.Update(state, _plates);
+        var alive = _plates.Where(p => p.Area > 0).ToList();
+        if (alive.Count == 0 || alive.Count >= _initialPlateCount * 2 / 3) return;
+        var id = FindFreePlateSlot(state);
+        if (id < 0) return;
+
+        var parent = alive.MaxBy(p => p.Area)!;
+        var c = UnitVector(parent.CenterLat * DEG2RAD, parent.CenterLon * DEG2RAD);
+        // Any direction at right angles to the centre: the way the new half will drift.
+        var random = UnitVector(Math.Asin(_rng.NextFloat(-1, 1)), _rng.NextFloat(-Math.PI, Math.PI));
+        var n = random - c * Vector3D.Dot(random, c);
+        if (n.Length < 1e-6) return;
+        n /= n.Length;
+
+        var gs = state.GridSize;
+        var split = new List<int>();
+        for (var i = 0; i < state.CellCount; i++)
+            if (state.PlateMap[i] == parent.Id
+                && Vector3D.Dot(UnitVector(RowToLat(i / gs, gs), ColToLon(i % gs, gs)), n) > 0)
+                split.Add(i);
+        if (split.Count == 0 || split.Count >= state.PlateMap.Count(p => p == parent.Id)) return;
+
+        // Parent's motion plus a rotation about c × n, which carries the centre towards n.
+        var av = parent.AngularVelocity;
+        var omega = ToVector(av)
+                    + Vector3D.Cross(c, n) * _rng.NextFloat(0.4, 0.8);
+        PlacePlate(new PlateInfo
+        {
+            Id = id,
+            IsOceanic = parent.IsOceanic,
+            Area = parent.Area / 2,
+            CenterLat = parent.CenterLat,
+            CenterLon = parent.CenterLon,
+            AngularVelocity = ToAngularVelocity(omega),
+        });
+        foreach (var i in split) state.PlateMap[i] = (ushort)id;
+        _lastBreakupMa = timeMa;
+
+        eventLog.Record(new GeoLogEntry
+        {
+            TimeMa = timeMa,
+            Type = "PLATE_BREAKUP",
+            Description = $"Plate {parent.Id} rifted apart, forming plate {id}",
+            Location = new LatLon(parent.CenterLat, parent.CenterLon),
+        });
+        bus.Emit("PLATE_BREAKUP", new { parentPlate = parent.Id, newPlate = id });
+    }
+
+    private static Vector3D ToVector(AngularVelocity av)
+        => UnitVector(av.Lat * DEG2RAD, av.Lon * DEG2RAD) * av.Rate;
+
+    private static AngularVelocity ToAngularVelocity(Vector3D omega)
+    {
+        var rate = Math.Max(omega.Length, 1e-9);
+        return new AngularVelocity
+        {
+            Lat = Math.Asin(Math.Clamp(omega.Z / rate, -1, 1)) / DEG2RAD,
+            Lon = Math.Atan2(omega.Y, omega.X) / DEG2RAD,
+            Rate = Math.Min(rate, MAX_PLATE_RATE),
+        };
+    }
+
+    /// <summary>Colliding continents resist: draw both plates towards their shared mean motion.</summary>
+    private void BrakeCollision(int plate1, int plate2, double deltaMa)
+    {
+        PlateInfo a = _plates[plate1], b = _plates[plate2];
+        if (a.Area + b.Area <= 0) return;
+        Vector3D va = ToVector(a.AngularVelocity), vb = ToVector(b.AngularVelocity);
+        var mean = (va * a.Area + vb * b.Area) / (a.Area + b.Area);
+        var keep = Math.Exp(-deltaMa / COLLISION_BRAKING_TIME_MA);
+        a.AngularVelocity = ToAngularVelocity(mean + (va - mean) * keep);
+        b.AngularVelocity = ToAngularVelocity(mean + (vb - mean) * keep);
+    }
+
+    private readonly record struct Vector3D(double X, double Y, double Z)
+    {
+        public double Length => Math.Sqrt(X * X + Y * Y + Z * Z);
+        public static double Dot(Vector3D a, Vector3D b) => a.X * b.X + a.Y * b.Y + a.Z * b.Z;
+        public static Vector3D Cross(Vector3D a, Vector3D b)
+            => new(a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X);
+        public static Vector3D operator +(Vector3D a, Vector3D b) => new(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
+        public static Vector3D operator -(Vector3D a, Vector3D b) => new(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
+        public static Vector3D operator *(Vector3D a, double k) => new(a.X * k, a.Y * k, a.Z * k);
+        public static Vector3D operator /(Vector3D a, double k) => a * (1 / k);
+    }
+
+    private static Vector3D UnitVector(double lat, double lon)
+        => new(Math.Cos(lat) * Math.Cos(lon), Math.Cos(lat) * Math.Sin(lon), Math.Sin(lat));
 
     /// <summary>
     /// Plates that have shrunk below MIN_PLATE_FRACTION of total cells are absorbed:
@@ -1441,7 +1150,7 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
                     plateMap[i] = (ushort)bestNeighbor;
             }
 
-            _plates[p].Area = 0;
+            RetirePlate(p);
 
             bus.Emit("PLATE_ABSORBED", new { absorbedPlate = p, absorbingPlate = bestNeighbor });
             eventLog.Record(new GeoLogEntry
@@ -1460,7 +1169,10 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     /// </summary>
     private void NucleateRiftPlates(SimulationState state, double timeMa)
     {
-        if (_plates.Count >= MAX_PLATES) return;
+        // Rifts always hold young floor. Without a limit nearly every one would become a plate.
+        if (timeMa - _lastNucleationMa < MIN_NUCLEATION_INTERVAL_MA) return;
+        if (_plates.Count(p => p.Area > 0) >= Math.Max(_initialPlateCount, 8)) return;
+        if (FindFreePlateSlot(state) < 0) return;
 
         var cc = state.CellCount;
         var gs = state.GridSize;
@@ -1540,10 +1252,10 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
             }
 
             if (riftCells.Count < minRiftSize) continue;
-            if (_plates.Count >= MAX_PLATES) break;
 
             // Create a new plate for this rift zone
-            var newPlateId = _plates.Count;
+            var newPlateId = FindFreePlateSlot(state);
+            if (newPlateId < 0) break;
             // Compute center of the rift zone
             double sumX = 0, sumY = 0, sumZ = 0;
             foreach (var cell in riftCells)
@@ -1567,16 +1279,12 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
                 Id = newPlateId,
                 CenterLat = centerLat,
                 CenterLon = centerLon,
-                AngularVelocity = new AngularVelocity
-                {
-                    Lat = _rng.NextFloat(-1, 1),
-                    Lon = _rng.NextFloat(-1, 1),
-                    Rate = _rng.NextFloat(0.3, 2.0),
-                },
+                AngularVelocity = RandomEulerPole(_rng, MIN_PLATE_RATE, MAX_PLATE_RATE),
                 IsOceanic = true,
                 Area = (double)riftCells.Count / cc,
             };
-            _plates.Add(newPlate);
+            PlacePlate(newPlate);
+            _lastNucleationMa = timeMa;
 
             // Reassign cells
             foreach (var cell in riftCells)
@@ -1595,4 +1303,43 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     public IReadOnlyList<PlateInfo> GetPlates() => _plates;
     public IReadOnlyList<HotspotInfo> GetHotspots() => _hotspots;
     public AtmosphericComposition GetAtmosphere() => _atmosphere;
+
+    // ── Snapshots ───────────────────────────────────────────────────────────────
+
+    /// <summary>Everything the engine carries between ticks apart from the maps and columns.</summary>
+    public sealed record TickState(
+        List<PlateInfo> Plates, List<HotspotInfo> Hotspots, AtmosphericComposition Atmosphere,
+        ulong[] Rng, double Accumulator, double[] PendingAngles, double PendingMa, long AdvectionSteps,
+        int InitialPlateCount, double? LastBreakupMa, double? LastNucleationMa, bool OnsetApplied,
+        Dictionary<long, double> CollisionDurations);
+
+    public TickState CaptureTickState() => new(
+        _plates, _hotspots, _atmosphere, _rng.GetState(), _accumulator, _pendingAngles, _pendingMa,
+        _advectionSteps, _initialPlateCount, double.IsFinite(_lastBreakupMa) ? _lastBreakupMa : null,
+        double.IsFinite(_lastNucleationMa) ? _lastNucleationMa : null,
+        _onsetCrustTransitionApplied, _collisionDurations);
+
+    public void RestoreTickState(TickState s)
+    {
+        _plates = s.Plates;
+        _hotspots = s.Hotspots;
+        // Other engines hold this object, so copy into it rather than replace it.
+        _atmosphere.N2 = s.Atmosphere.N2;
+        _atmosphere.O2 = s.Atmosphere.O2;
+        _atmosphere.CO2 = s.Atmosphere.CO2;
+        _atmosphere.H2O = s.Atmosphere.H2O;
+        _atmosphere.CH4 = s.Atmosphere.CH4;
+        _rng.SetState(s.Rng);
+        _accumulator = s.Accumulator;
+        _pendingAngles = s.PendingAngles;
+        _pendingMa = s.PendingMa;
+        _advectionSteps = s.AdvectionSteps;
+        _initialPlateCount = s.InitialPlateCount;
+        _lastBreakupMa = s.LastBreakupMa ?? double.NegativeInfinity;
+        _lastNucleationMa = s.LastNucleationMa ?? double.NegativeInfinity;
+        _onsetCrustTransitionApplied = s.OnsetApplied;
+        _collisionDurations.Clear();
+        foreach (var (k, v) in s.CollisionDurations) _collisionDurations[k] = v;
+        _boundaries = null;
+    }
 }

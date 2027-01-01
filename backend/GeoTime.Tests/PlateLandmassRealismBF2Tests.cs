@@ -229,13 +229,13 @@ public class PlateLandmassRealismBF2Tests
             new()
             {
                 Id = 0, CenterLat = 0, CenterLon = -45, IsOceanic = false, Area = 0.5,
-                // Opposite sense to Rate on plate 1 so the mid-lon contact is convergent.
-                AngularVelocity = new AngularVelocity { Lat = 90, Lon = 0, Rate = -8 },
+                // Eastward, towards plate 1 moving west, so the mid-lon contact is convergent.
+                AngularVelocity = new AngularVelocity { Lat = 90, Lon = 0, Rate = 8 },
             },
             new()
             {
                 Id = 1, CenterLat = 0, CenterLon = 45, IsOceanic = false, Area = 0.5,
-                AngularVelocity = new AngularVelocity { Lat = 90, Lon = 0, Rate = 8 },
+                AngularVelocity = new AngularVelocity { Lat = 90, Lon = 0, Rate = -8 },
             },
         };
 

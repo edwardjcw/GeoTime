@@ -43,7 +43,7 @@ public sealed class OpenAiProvider : ILlmProvider
 
         try
         {
-            var baseUrl = cfg.BaseUrl ?? DefaultBase;
+            var baseUrl = cfg.BaseUrl.OrDefault(DefaultBase).TrimEnd('/');
             var request = new HttpRequestMessage(HttpMethod.Get, $"{baseUrl}/models");
             request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", cfg.ApiKey);
             var resp = await _http.SendAsync(request, ct);
@@ -60,8 +60,8 @@ public sealed class OpenAiProvider : ILlmProvider
     public async Task<string> GenerateAsync(string systemPrompt, string userPrompt, CancellationToken ct = default)
     {
         var cfg     = GetConfig();
-        var baseUrl = cfg.BaseUrl ?? DefaultBase;
-        var model   = cfg.Model  ?? DefaultModel;
+        var baseUrl = cfg.BaseUrl.OrDefault(DefaultBase).TrimEnd('/');
+        var model   = cfg.Model.OrDefault(DefaultModel);
 
         var body = new
         {
@@ -91,8 +91,8 @@ public sealed class OpenAiProvider : ILlmProvider
         [EnumeratorCancellation] CancellationToken ct = default)
     {
         var cfg     = GetConfig();
-        var baseUrl = cfg.BaseUrl ?? DefaultBase;
-        var model   = cfg.Model  ?? DefaultModel;
+        var baseUrl = cfg.BaseUrl.OrDefault(DefaultBase).TrimEnd('/');
+        var model   = cfg.Model.OrDefault(DefaultModel);
 
         var body = new
         {
@@ -121,10 +121,11 @@ public sealed class OpenAiProvider : ILlmProvider
             var json = line["data: ".Length..];
             if (json == "[DONE]") break;
             using var doc = JsonDocument.Parse(json);
-            var delta = doc.RootElement
-                           .GetProperty("choices")[0]
-                           .GetProperty("delta");
-            if (delta.TryGetProperty("content", out var content))
+            // Compatible endpoints (e.g. Azure) also send chunks with an empty "choices" array.
+            if (!doc.RootElement.TryGetProperty("choices", out var choices) || choices.GetArrayLength() == 0)
+                continue;
+            if (choices[0].TryGetProperty("delta", out var delta)
+                && delta.TryGetProperty("content", out var content))
             {
                 var text = content.GetString() ?? "";
                 if (!string.IsNullOrEmpty(text))

@@ -29,6 +29,11 @@ export interface InspectInfo {
   reefPresent: boolean;
 }
 
+/** Heights of the panels stacked along the bottom edge (px). */
+const TIMELINE_HEIGHT = 40;
+const CROSS_SECTION_HEIGHT = 320;
+const HUD_HEIGHT = 36;
+
 export class AppShell {
   // ── Root containers ─────────────────────────────────────────────────────
   private root: HTMLElement;
@@ -144,6 +149,7 @@ export class AppShell {
   private _llmSetupPanelEl: HTMLElement = document.createElement('div');
   private _llmSettingsChangedCb: ((provider: string, settings?: { apiKey?: string; model?: string; baseUrl?: string }) => void) | null = null;
   private _llmSetupCb: ((provider: string) => void) | null = null;
+  private _llmOpenCb: (() => void) | null = null;
 
   // ── Callbacks ───────────────────────────────────────────────────────────
   private newPlanetCb: (() => void) | null = null;
@@ -168,6 +174,9 @@ export class AppShell {
   private _descModal: HTMLElement = document.createElement('div');
   private _descModalVisible = false;
   private _descOpenCb: (() => void) | null = null;
+  private _descCloseCb: (() => void) | null = null;
+  private _descOutsideHandler: ((e: MouseEvent) => void) | null = null;
+  private _descOutsideTimer: ReturnType<typeof setTimeout> | undefined;
 
   // ── Event layer controls (Phase D6) ─────────────────────────────────────
   private _eventLayerGroup: HTMLElement = document.createElement('div');
@@ -305,7 +314,6 @@ export class AppShell {
     // ── Layer legend panel (floating, lower-left, hidden by default) ──────
     this.legendPanel = el('div', {
       position: 'absolute',
-      bottom: '48px',
       left: '12px',
       minWidth: '150px',
       background: 'rgba(10,10,14,0.88)',
@@ -752,8 +760,10 @@ export class AppShell {
       position: 'absolute',
       top: '36px',
       right: '0',
-      bottom: '0',
       width: '260px',
+      // Padding and border count towards the width, so the toggle tab at
+      // right: 260px sits beside the sidebar instead of over its buttons.
+      boxSizing: 'border-box',
       background: 'rgba(10,10,14,0.88)',
       borderLeft: '1px solid rgba(255,255,255,0.08)',
       padding: '16px 14px',
@@ -966,8 +976,7 @@ export class AppShell {
       position: 'absolute',
       left: '0',
       right: '0',
-      bottom: '0',
-      height: '40px',
+      height: `${TIMELINE_HEIGHT}px`,
       background: 'rgba(10,10,14,0.85)',
       borderTop: '1px solid rgba(255,255,255,0.10)',
       display: 'flex',
@@ -1006,7 +1015,8 @@ export class AppShell {
       left: '0',
       right: '0',
       bottom: '0',
-      height: '320px',
+      boxSizing: 'border-box',
+      height: `${CROSS_SECTION_HEIGHT}px`,
       background: 'rgba(10,10,14,0.95)',
       borderTop: '1px solid rgba(255,255,255,0.12)',
       display: 'none',
@@ -1104,7 +1114,6 @@ export class AppShell {
     // ── Sidebar toggle tab ────────────────────────────────────────────────
     this.sidebarToggle = el('div', {
       position: 'absolute',
-      top: '50%',
       right: '260px',
       transform: 'translateY(-50%)',
       width: '22px',
@@ -1124,6 +1133,22 @@ export class AppShell {
     this.sidebarToggle.textContent = '▶';
     this.sidebarToggle.addEventListener('click', () => this.toggleSidebar());
     this.root.appendChild(this.sidebarToggle);
+
+    this.layoutBottomPanels();
+  }
+
+  /**
+   * Stack the bottom panels: cross-section (when open), then the timeline, then
+   * whatever sits above them. Keeps them from covering the end of the sidebar.
+   */
+  private layoutBottomPanels(): void {
+    const timelineBottom = this.crossSectionOpen ? CROSS_SECTION_HEIGHT : 0;
+    const free = timelineBottom + TIMELINE_HEIGHT;
+    this.timelineStrip.style.bottom = `${timelineBottom}px`;
+    this.sidebar.style.bottom = `${free}px`;
+    this.legendPanel.style.bottom = `${free + 8}px`;
+    // Centre the tab on the visible part of the sidebar.
+    this.sidebarToggle.style.top = `calc(50% + ${(HUD_HEIGHT - free) / 2}px)`;
   }
 
   // ── Public API ──────────────────────────────────────────────────────────
@@ -1286,6 +1311,11 @@ export class AppShell {
     }
   }
 
+  /** Whether the wind particle toggle is currently on. */
+  isWindActive(): boolean {
+    return this._windActive;
+  }
+
   /** Whether a layer overlay toggle is currently active. */
   isLayerActive(name: string): boolean {
     return this.activeLayers.has(name);
@@ -1356,12 +1386,14 @@ export class AppShell {
   showCrossSection(): void {
     this.crossSectionOpen = true;
     this.crossSectionPanel.style.display = 'flex';
+    this.layoutBottomPanels();
   }
 
   /** Hide the cross-section panel. */
   hideCrossSection(): void {
     this.crossSectionOpen = false;
     this.crossSectionPanel.style.display = 'none';
+    this.layoutBottomPanels();
   }
 
   /** Get the cross-section canvas for rendering. */
@@ -1405,7 +1437,7 @@ export class AppShell {
       ['Elevation', `${info.elevation.toFixed(0)} m`],
       ['Crust Thickness', `${info.crustThickness.toFixed(1)} km`],
       ['Rock Type', info.rockType],
-      ['Rock Age', `${info.rockAge.toFixed(1)} Ma`],
+      ['Rock Age', `${info.rockAge.toFixed(1)} million years`],
       ['Plate ID', `${info.plateId}`],
       ['Soil Order', info.soilOrder],
       ['Soil Depth', `${info.soilDepth.toFixed(2)} m`],
@@ -1458,6 +1490,11 @@ export class AppShell {
     this._descOpenCb = cb;
   }
 
+  /** Register callback for the description modal being closed by the user. */
+  onDescribeClose(cb: () => void): void {
+    this._descCloseCb = cb;
+  }
+
   /** Show the description modal with a loading spinner. */
   showDescriptionModal(): void {
     this._descModal.innerHTML = '';
@@ -1485,14 +1522,22 @@ export class AppShell {
     this._descModal.style.display = 'flex';
     this._descModalVisible = true;
 
-    // Close on outside click
+    // Close on outside click. Attached late so the click that opened the modal
+    // does not close it; re-opening replaces the previous listener.
+    this._removeDescOutsideHandler();
     const onOutside = (e: MouseEvent) => {
-      if (!this._descModal.contains(e.target as Node)) {
-        this.hideDescriptionModal();
-        document.removeEventListener('click', onOutside);
-      }
+      if (!this._descModal.contains(e.target as Node)) this.hideDescriptionModal();
     };
-    setTimeout(() => document.addEventListener('click', onOutside), 100);
+    this._descOutsideHandler = onOutside;
+    this._descOutsideTimer = setTimeout(() => document.addEventListener('click', onOutside), 100);
+  }
+
+  private _removeDescOutsideHandler(): void {
+    clearTimeout(this._descOutsideTimer);
+    if (this._descOutsideHandler) {
+      document.removeEventListener('click', this._descOutsideHandler);
+      this._descOutsideHandler = null;
+    }
   }
 
   /** Populate the description modal with a full DescriptionResponse. */
@@ -1632,8 +1677,11 @@ export class AppShell {
 
   /** Hide (but don't destroy) the description modal. */
   hideDescriptionModal(): void {
+    this._removeDescOutsideHandler();
+    if (!this._descModalVisible) return;
     this._descModal.style.display = 'none';
     this._descModalVisible = false;
+    this._descCloseCb?.();
   }
 
   // ── Event Layer API (Phase D6) ─────────────────────────────────────────
@@ -1645,6 +1693,14 @@ export class AppShell {
 
   /** Populate the event layer type dropdown with available types. */
   setEventLayerTypes(types: string[]): void {
+    // Called after every tick: leave an unchanged list alone so an open dropdown
+    // stays open, and keep the user's selection when the list does change.
+    const current = Array.from(this._eventLayerSelect.options)
+      .filter((o) => o.value !== '')
+      .map((o) => o.value);
+    if (types.length > 0 && types.join('\n') === current.join('\n')) return;
+    const selected = this._eventLayerSelect.value;
+
     this._eventLayerSelect.innerHTML = '';
     const placeholder = document.createElement('option');
     placeholder.value = '';
@@ -1658,6 +1714,7 @@ export class AppShell {
       opt.textContent = t;
       this._eventLayerSelect.appendChild(opt);
     }
+    if (types.includes(selected)) this._eventLayerSelect.value = selected;
     this._eventLayerSelect.style.display = this._eventLayerActive ? 'block' : 'none';
   }
 
@@ -1767,7 +1824,7 @@ export class AppShell {
   /** Update the per-agent status display. */
   updateAgentStatuses(statuses: Record<string, 'idle' | 'running' | 'done'>): void {
     for (const [key, el] of this.agentPanelRows) {
-      const s = statuses[key] ?? 'idle';
+      const s = statuses[key] ?? combinedStatus(statuses, `${key}:`);
       if (s === 'running') {
         el.textContent = '● running';
         el.style.color = '#4af';
@@ -2299,6 +2356,11 @@ export class AppShell {
     this._llmSetupCb = cb;
   }
 
+  /** Register a callback invoked when the LLM settings panel is opened. */
+  onLlmPanelOpen(cb: () => void): void {
+    this._llmOpenCb = cb;
+  }
+
   /** Programmatically open the LLM settings panel. */
   openLlmPanel(): void {
     if (!this._llmPanelOpen) this._toggleLlmPanel();
@@ -2316,9 +2378,11 @@ export class AppShell {
     this._llmPanelOpen = !this._llmPanelOpen;
     this._llmPanel.style.display = this._llmPanelOpen ? 'flex' : 'none';
     this._llmBtn.style.background = this._llmPanelOpen ? 'rgba(255,255,255,0.15)' : 'none';
+    if (this._llmPanelOpen) this._llmOpenCb?.();
   }
 
   dispose(): void {
+    this._removeDescOutsideHandler();
     this.root.innerHTML = '';
     this.newPlanetCb = null;
     this.logOpenCb = null;
@@ -2340,7 +2404,9 @@ export class AppShell {
     this.abortRequestCb = null;
     this._llmSettingsChangedCb = null;
     this._llmSetupCb = null;
+    this._llmOpenCb = null;
     this._descOpenCb = null;
+    this._descCloseCb = null;
     this._eventLayerChangeCb = null;
   }
 
@@ -2366,6 +2432,16 @@ const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
   'July', 'August', 'September', 'October', 'November', 'December',
 ];
+
+/** Overall status of an agent reported as sub-phases (e.g. `tectonic:advection`). */
+function combinedStatus(
+  statuses: Record<string, 'idle' | 'running' | 'done'>,
+  prefix: string,
+): 'idle' | 'running' | 'done' {
+  const parts = Object.keys(statuses).filter((k) => k.startsWith(prefix)).map((k) => statuses[k]);
+  if (parts.includes('running')) return 'running';
+  return parts.includes('done') ? 'done' : 'idle';
+}
 
 /** Create a styled div. */
 function el(

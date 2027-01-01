@@ -1,3 +1,5 @@
+import { SoilOrder } from './shared/types';
+
 /** Map statistics for layer overlay diagnostics. */
 export interface MapStats {
   min: number;
@@ -170,24 +172,25 @@ export function topoColor(h: number): [number, number, number] {
   return [255, 255, 255];
 }
 
-/** USDA soil order (0-12) → RGB colour for the soil layer overlay. */
+const SOIL_ORDER_COLORS: Record<SoilOrder, [number, number, number]> = {
+  [SoilOrder.NONE]:       [180, 180, 180],
+  [SoilOrder.ALFISOL]:    [160, 120, 60],
+  [SoilOrder.ANDISOL]:    [100, 80, 40],
+  [SoilOrder.ARIDISOL]:   [230, 200, 120],
+  [SoilOrder.ENTISOL]:    [200, 180, 140],
+  [SoilOrder.GELISOL]:    [220, 240, 255],
+  [SoilOrder.HISTOSOL]:   [60, 100, 60],
+  [SoilOrder.INCEPTISOL]: [140, 170, 100],
+  [SoilOrder.MOLLISOL]:   [180, 140, 80],
+  [SoilOrder.OXISOL]:     [80, 50, 20],
+  [SoilOrder.SPODOSOL]:   [100, 130, 160],
+  [SoilOrder.ULTISOL]:    [120, 80, 40],
+  [SoilOrder.VERTISOL]:   [160, 100, 140],
+};
+
+/** USDA soil order → RGB colour for the soil layer overlay. */
 export function soilOrderColor(order: number): [number, number, number] {
-  switch (order) {
-    case 0: return [180, 180, 180];
-    case 1: return [160, 120, 60];
-    case 2: return [100, 80, 40];
-    case 3: return [230, 200, 120];
-    case 4: return [200, 180, 140];
-    case 5: return [220, 240, 255];
-    case 6: return [60, 100, 60];
-    case 7: return [140, 170, 100];
-    case 8: return [180, 140, 80];
-    case 9: return [80, 50, 20];
-    case 10: return [100, 130, 160];
-    case 11: return [120, 80, 40];
-    case 12: return [160, 100, 140];
-    default: return [180, 180, 180];
-  }
+  return SOIL_ORDER_COLORS[order as SoilOrder] ?? SOIL_ORDER_COLORS[SoilOrder.NONE];
 }
 
 /** Map raw height (m) to topo palette input with hybrid physical/stretch rules. */
