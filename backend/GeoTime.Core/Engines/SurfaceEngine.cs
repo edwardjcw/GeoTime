@@ -17,6 +17,9 @@ public sealed class SurfaceEngine(EventBus bus, EventLog log, uint seed, int gri
     /// <summary>Tolerance so sums such as 5 x 0.1 still count as a full 0.5 tick.</summary>
     internal const double TickEpsilon = 1e-9;
 
+    /// <summary>Longest single step (Ma).</summary>
+    private const double MaxStepMa = 1.0;
+
     private SimulationState? _state;
     private StratigraphyStack? _strat;
     private double _accumulator;
@@ -34,17 +37,20 @@ public sealed class SurfaceEngine(EventBus bus, EventLog log, uint seed, int gri
         SurfaceTickResult? last = null;
         while (_accumulator >= minTick - TickEpsilon)
         {
-            _accumulator = Math.Max(0, _accumulator - minTick);
-            last = Process(timeMa - _accumulator, minTick);
+            // Long ticks take longer steps: nothing here changes much faster than that.
+            var whole = Math.Floor((_accumulator + TickEpsilon) / minTick) * minTick;
+            var step = Math.Min(whole, Math.Max(minTick, MaxStepMa));
+            _accumulator = Math.Max(0, _accumulator - step);
+            last = Process(timeMa - _accumulator, step);
         }
         return last;
     }
 
     private SurfaceTickResult Process(double t, double dt)
     {
-        var er = _erosion.Tick(t, dt, _state!, _strat!, _rng);
         var gl = _glacial.Tick(t, dt, _state!, _strat!, _rng);
-        var we = _weathering.Tick(t, dt, _state!, _strat!, _rng);
+        var er = _erosion.Tick(t, dt, _state!, _strat!, _rng, _glacial.MeltwaterLoad);
+        var we = _weathering.Tick(t, dt, _state!, _strat!, _rng, _erosion.Swept);
         var pe = _pedogenesis.Tick(t, dt, _state!, _strat!);
 
         if (er.CellsAffected > 0)

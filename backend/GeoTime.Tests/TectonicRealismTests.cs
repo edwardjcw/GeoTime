@@ -51,7 +51,8 @@ public class TectonicRealismTests
     public void PlateMotionDoesNotWearContinentsAway()
     {
         // Thin continental edges used to sink with the ocean floor, which lost over a quarter of
-        // the crust in 2 Ga and drowned most of the land.
+        // the crust in 2 Ga and drowned most of the land. Without rivers nothing feeds the trenches
+        // with sediment, so arcs make crust grow here; ReliefTests checks the full balance.
         double Excess(SimulationState s)
         {
             double sum = 0;
@@ -66,7 +67,7 @@ public class TectonicRealismTests
             for (var t = -2000; t < 0; t += 20) engine.Tick(t, 20);
             return Excess(state) / before;
         }).ToList();
-        Assert.InRange(ratios.Average(), 0.85, 1.3);
+        Assert.InRange(ratios.Average(), 0.85, 1.9);
     }
 
     [Fact]

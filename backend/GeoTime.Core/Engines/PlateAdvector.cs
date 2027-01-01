@@ -18,6 +18,9 @@ internal static class PlateAdvector
     /// <summary>Crust at least this thick (km) is treated as continental.</summary>
     public const float ContinentalCrustKm = 20f;
 
+    /// <summary>Crust thicker than this (km), such as an island arc, is too buoyant to sink (Cloos, 1993).</summary>
+    public const float BuoyantCrustKm = 15f;
+
     internal sealed class Result
     {
         /// <summary>Per destination cell: the cell its surface rock came from, or −1 for a rift gap.</summary>
@@ -86,13 +89,13 @@ internal static class PlateAdvector
 
         return new Result { SourceOf = sourceOf, OverriddenOf = overridden };
 
-        // Which of two overlapping plates ends up on top. Continental crust is buoyant and always
-        // overrides oceanic; between two ocean floors the older, denser one sinks; otherwise the
+        // Which of two overlapping plates ends up on top. Continents and island arcs are buoyant and
+        // always override ocean floor; between two ocean floors the older, denser one sinks; otherwise the
         // plate already in place stays. All plate-level or positional, so margins stay coherent.
         bool Overrides(int challenger, int holder, int dest)
         {
-            var c = crust[challenger] >= ContinentalCrustKm;
-            var h = crust[holder] >= ContinentalCrustKm;
+            var c = crust[challenger] >= BuoyantCrustKm;
+            var h = crust[holder] >= BuoyantCrustKm;
             if (c != h) return c;
             int cp = plateMap[challenger], hp = plateMap[holder];
             if (!c && oceanFloorAge[cp] != oceanFloorAge[hp]) return oceanFloorAge[cp] > oceanFloorAge[hp];

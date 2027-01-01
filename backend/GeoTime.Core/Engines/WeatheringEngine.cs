@@ -40,13 +40,15 @@ public sealed class WeatheringEngine(int gridSize)
         return CHEM_BASE * Math.Exp(CHEM_TEMP_FACTOR * (temp - 15)) * (1 + precip * CHEM_PRECIP_FACTOR);
     }
 
+    /// <param name="swept">Cells whose soil film rivers have just removed or buried.</param>
     public WeatheringResult Tick(double timeMa, double deltaMa, SimulationState state,
-        StratigraphyStack strat, Xoshiro256ss rng)
+        StratigraphyStack strat, Xoshiro256ss rng, bool[]? swept = null)
     {
         // Losses only touch the cell itself, so rows run in parallel.
         Parallel.For(0, gridSize, row =>
         {
-            for (var i = row * gridSize; i < (row + 1) * gridSize; i++) Weather(i, timeMa, deltaMa, state, strat);
+            for (var i = row * gridSize; i < (row + 1) * gridSize; i++)
+                Weather(i, timeMa, deltaMa, state, strat, swept?[i] ?? false);
         });
 
         // Dust lands on neighbouring cells, so that part runs in order.
@@ -69,6 +71,7 @@ public sealed class WeatheringEngine(int gridSize)
             var loess = Math.Min(_windborne[i] * LOESS_FRACTION, LOESS_RATE * deltaMa);
             if (!(loess > 0.001)) continue;
             state.HeightMap[di] += (float)loess;
+            state.CrustThicknessMap[di] += (float)(loess / 1000);
             totalDepo += loess;
             _loess[di] += loess;
         }
@@ -96,7 +99,7 @@ public sealed class WeatheringEngine(int gridSize)
     }
 
     /// <summary>Weathers one cell in place and records what it lost to chemistry and to wind.</summary>
-    private void Weather(int i, double timeMa, double deltaMa, SimulationState state, StratigraphyStack strat)
+    private void Weather(int i, double timeMa, double deltaMa, SimulationState state, StratigraphyStack strat, bool swept)
     {
         _chemical[i] = 0;
         _windborne[i] = 0;
@@ -108,12 +111,16 @@ public sealed class WeatheringEngine(int gridSize)
         {
             // The product depends on climate alone, so the parent rock is not looked up.
             var product = GetWeatheringProduct(RockType.IGN_GRANITE, temp, precip);
-            var renewed = SedimentDeposition.TryRenewFilm(strat, i, product, timeMa, chemAmt, chemAmt * PRODUCT_DENSITY);
+            var renewed = !swept && SedimentDeposition.TryRenewFilm(strat, i, product, timeMa, chemAmt, chemAmt * PRODUCT_DENSITY);
             var eroded = renewed ? chemAmt : strat.ErodeTop(i, chemAmt);
             if (eroded > 0)
             {
-                if (!renewed) AddBed(strat, i, product, timeMa, eroded * PRODUCT_DENSITY);
-                state.HeightMap[i] -= (float)(eroded * (1 - PRODUCT_DENSITY));
+                if (!renewed && !swept) AddBed(strat, i, product, timeMa, eroded * PRODUCT_DENSITY);
+                // Without a film to keep the residue, all of it goes, but the height change is the same
+                // as the thickness taken off the column.
+                var lost = swept ? eroded : eroded * (1 - PRODUCT_DENSITY);
+                state.HeightMap[i] -= (float)lost;
+                state.CrustThicknessMap[i] -= (float)(lost / 1000);
                 _chemical[i] = eroded;
             }
         }
@@ -125,6 +132,7 @@ public sealed class WeatheringEngine(int gridSize)
         if (!(aeolAmt > 0.001)) return;
         _windborne[i] = strat.ErodeTop(i, aeolAmt);
         state.HeightMap[i] -= (float)_windborne[i];
+        state.CrustThicknessMap[i] -= (float)(_windborne[i] / 1000);
     }
 }
 

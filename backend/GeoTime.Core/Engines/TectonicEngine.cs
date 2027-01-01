@@ -32,7 +32,7 @@ public sealed class TectonicPhaseTimings
 /// <summary>
 /// Main tectonic engine: plate motion, boundary processes, isostasy, volcanism.
 /// </summary>
-public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, double minTickInterval = 0.1, GpuComputeService? gpu = null)
+public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, double minTickInterval = 0.1)
 {
     private const double ISOSTATIC_RATIO = 2.7 / 3.3;
     /// <summary>
@@ -48,7 +48,13 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     private const double TWO_PI = 2 * Math.PI;
 
     /// <summary>Default deep-ocean floor height for rift gap fill (metres).</summary>
-    private const float GAP_FLOOR_HEIGHT = -4000f;
+    private const float GAP_FLOOR_HEIGHT = -2600f;
+
+    /// <summary>All the sea water, as the depth (m) it would have spread over the whole planet. Earth's is about 2600.</summary>
+    internal const double WATER_LAYER_M = 2500;
+
+    /// <summary>Thermal age (Ma) of the sea floor of a planet whose plates do not move yet.</summary>
+    private const double RESURFACING_AGE_MA = 40;
 
     /// <summary>Thin oceanic crust thickness for newly created rift cells (km).</summary>
     private const float GAP_CRUST_KM = 7f;
@@ -79,9 +85,24 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     /// <summary>Uplift of a continental collision front, metres per Ma per °/Ma of closing speed.</summary>
     private const double COLLISION_UPLIFT_PER_MA = 280.0;
 
+    /// <summary>The same along a coast where ocean floor sinks beneath a continent, as in the Andes.</summary>
+    private const double SUBDUCTION_UPLIFT_PER_MA = 120.0;
+
+    /// <summary>Half-width (one standard deviation, km) of a mountain belt.</summary>
+    private const double MOUNTAIN_BELT_SIGMA_KM = 110;
+
+    /// <summary>Downward pull (m/Ma) on a sinking plate's edge; isostasy limits the trench to ten times this.</summary>
+    private const double TRENCH_PULL_PER_MA = 320;
+
     /// <summary>Uplift where one plate overrides another during advection (metres per Ma).</summary>
     private const double CONTINENTAL_OVERLAP_UPLIFT_PER_MA = 50.0;
     private const double OCEANIC_OVERLAP_UPLIFT_PER_MA = 10.0;
+
+    /// <summary>Share of ocean-floor sediment scraped off at a trench; the rest is subducted (von Huene and Scholl, 1991).</summary>
+    private const float SEDIMENT_ACCRETED_SHARE = 0.25f;
+
+    /// <summary>Thickness (km) of the sediment that ordinary ocean floor carries at most.</summary>
+    private const float OCEAN_SEDIMENT_KM = 1f;
 
     /// <summary>Crust thicker than this (km) is too weak to hold itself up and spreads sideways.</summary>
     private const float SPREADING_CRUST_KM = 34f;
@@ -92,8 +113,15 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     /// </summary>
     private const float TORN_MARGIN_STEEPNESS = 1.5f;
 
+    /// <summary>How long (Ma) after break-up the edges of a rift go on stretching, and how far (km) from it.</summary>
+    private const double RIFT_STRETCHING_MA = 30;
+    private const double RIFT_REACH_KM = 250;
+
     /// <summary>Time (Ma) for over-thickened crust to spread out, as Tibet is doing today.</summary>
     private const double CRUST_SPREADING_TIME_MA = 25.0;
+
+    /// <summary>Time (Ma) over which tears left by plate motion on the grid are mended.</summary>
+    private const double SHOAL_LIFETIME_MA = 15.0;
 
     /// <summary>Time (Ma) for a continental collision to bring two plates to a common motion.</summary>
     private const double COLLISION_BRAKING_TIME_MA = 15.0;
@@ -103,6 +131,16 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     /// 2–13 cm/yr, the range of plates on Earth.
     /// </summary>
     internal const double MIN_PLATE_RATE = 0.2, MAX_PLATE_RATE = 1.2;
+
+    /// <summary>Time (Ma) for plate motions to follow a change in the forces, as in known reorganisations.</summary>
+    private const double FORCE_RESPONSE_TIME_MA = 8.0;
+
+    /// <summary>Age (Ma) at which sea floor beside a continent starts to sink.</summary>
+    private const double SINKING_AGE_MA = 180;
+    private const double MIN_INITIATION_INTERVAL_MA = 20;
+    private const double MIN_BASIN_AREA_KM2 = 5e6;
+    /// <summary>First speed (°/Ma) of a plate that has just begun to sink.</summary>
+    private const double INITIATION_RATE = 0.3;
 
     /// <summary>Uplift fades to zero as terrain nears this height; gravity limits real ranges to about 9 km.</summary>
     private const float MAX_MOUNTAIN_HEIGHT_M = 9000f;
@@ -122,9 +160,17 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     /// <summary>A plate counts as continental when at least this share of its area is continental crust.</summary>
     internal const double CONTINENTAL_PLATE_AREA_FRACTION = 0.15;
 
-    /// <summary>Thickness (km) at which an arc stops growing, and its growth rate per °/Ma of closing speed.</summary>
+    /// <summary>Thickness (km) at which arcs stop growing: island arcs, and arcs on a continent like the Andes.</summary>
     private const float MATURE_ARC_CRUST_KM = 31f;
-    private const double ARC_GROWTH_KM_PER_MA = 0.5;
+    private const float CONTINENTAL_ARC_CRUST_KM = 50f;
+
+    /// <summary>
+    /// New crust (km³ per km of trench per Ma) from melting above a sinking plate, per °/Ma of
+    /// closing speed. Earth's arcs make 3 to 5 km³ a year (here 3.4) along some 40,000 km of trench at
+    /// a mean 0.6°/Ma, while the sinking plate grinds some 1.4 km³ a year off the edge above it (Stern and
+    /// Scholl, 2010; Clift and others, 2009). This is the net gain; subducted sediment is separate.
+    /// </summary>
+    private const double ARC_PRODUCTION_KM2_PER_MA = 85;
 
     /// <summary>Longest plate step in cells; longer ticks are split so collisions are not jumped over.</summary>
     private const double MAX_CELLS_PER_STEP = 4;
@@ -135,6 +181,14 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
 
     /// <summary>Least time between supercontinent breakups (Ma).</summary>
     private const double MIN_BREAKUP_INTERVAL_MA = 10.0;
+
+    /// <summary>
+    /// A plate with more continent than this share of the planet traps the mantle's heat until it
+    /// splits (Gurnis, 1988). Eurasia holds 0.11, Pangaea held 0.29.
+    /// </summary>
+    private const double SUPERCONTINENT_FRACTION = 0.13;
+    /// <summary>Time (Ma) for that heat to build up again after a break-up.</summary>
+    private const double SUPERCONTINENT_HEATING_MA = 60;
 
     /// <summary>How far a rift strays from a straight line, in planet radii.</summary>
     private const double RIFT_WAVINESS = 0.35;
@@ -168,6 +222,13 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     /// onset ≤ start, or via the one-time BF-2 onset transition).
     /// </summary>
     private bool _onsetCrustTransitionApplied;
+
+    private double _lastInitiationMa = double.NegativeInfinity;
+
+    // Derived from the maps at every step, so snapshots do not need them.
+    private float[] _thermalOffset = [];
+    private float[] _beltUplift = [];
+    private bool _hasUplift;
 
     /// <summary>Boundary cells from the latest classification; replaced, never modified, by later ticks.</summary>
     private volatile List<BoundaryCell>? _boundaries;
@@ -215,6 +276,7 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         _initialPlateCount = plates.Count;
         _lastBreakupMa = double.NegativeInfinity;
         _lastNucleationMa = double.NegativeInfinity;
+        _lastInitiationMa = double.NegativeInfinity;
         _boundaries = null;
     }
 
@@ -277,20 +339,26 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
                     ConsolidatePlateFragments(state);
                     ManagePlateLifecycle(state, t);
                     MaybeBreakUpSupercontinent(state, t);
+                    MaybeStartSubduction(state, t);
                 }
-                SpreadThickCrust(state, dt);
+                SmoothSeaFloor(state, dt);
+                SpreadThickCrust(state, dt, NearYoungRifts(state, t));
                 UpdatePlateProperties(state);
                 timings.CollisionMs += sw.Elapsed.TotalMilliseconds;
 
                 sw.Restart();
                 boundaries = ClassifyBoundaries(state, t);
                 _boundaries = boundaries;
+                DrivePlates(state, boundaries, dt, t);
                 timings.BoundaryMs += sw.Elapsed.TotalMilliseconds;
             }
             else
             {
                 Report("tectonic:collision");
             }
+
+            UpdateOceanFloor(state, t);
+            UpdateUpliftBelts(state, boundaries);
 
             Report("tectonic:boundaries");
             Report("tectonic:dynamics");
@@ -332,6 +400,11 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         var sw = Stopwatch.StartNew();
         ProcessConvergent(boundaries, deltaMa, timeMa, state);
         ProcessDivergent(boundaries, deltaMa, timeMa, state);
+        if (_hasUplift)
+            Parallel.For(0, state.CellCount, i =>
+            {
+                if (_beltUplift[i] > 0) Uplift(state, i, _beltUplift[i] * deltaMa);
+            });
         timings.BoundaryMs += sw.Elapsed.TotalMilliseconds;
 
         sw.Restart();
@@ -379,6 +452,24 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         if (_state == null) return [];
         return _boundaries = BoundaryClassifier.Classify(_state.PlateMap, _plates.ToArray(), _state.GridSize);
     }
+
+    /// <summary>
+    /// Crust (km) that a sinking plate leaves behind on the plate above. Most sediment goes down with
+    /// the floor. Thinned margins and young arcs are lighter: the thicker the piece, the more of it
+    /// shears off, and at <see cref="PlateAdvector.BuoyantCrustKm"/> all of it stays
+    /// (Cloos, 1993; Tetreault and Buiter, 2014).
+    /// </summary>
+    internal static float ScrapedCrust(float sinkingKm)
+    {
+        var extra = sinkingKm - GAP_CRUST_KM;
+        if (extra <= 0) return 0;
+        const float Buoyant = PlateAdvector.BuoyantCrustKm - GAP_CRUST_KM;
+        var thick = Math.Clamp((extra - OCEAN_SEDIMENT_KM) / (Buoyant - OCEAN_SEDIMENT_KM), 0, 1);
+        return extra * (SEDIMENT_ACCRETED_SHARE + (1 - SEDIMENT_ACCRETED_SHARE) * thick);
+    }
+
+    private static float ArcLimit(float crustKm)
+        => crustKm >= MATURE_ARC_CRUST_KM ? CONTINENTAL_ARC_CRUST_KM : MATURE_ARC_CRUST_KM;
 
     // ── Plate advection ─────────────────────────────────────────────────────────
 
@@ -439,9 +530,7 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
                 newSuture[i] = true;
                 return;
             }
-            // Only plain ocean crust sinks. Anything thicker (arcs, the thin outer edge of a
-            // continent) is scraped off onto the plate above, or continents would waste away.
-            addedCrust[i] = Math.Max(0, state.CrustThicknessMap[under[i]] - GAP_CRUST_KM);
+            addedCrust[i] = ScrapedCrust(state.CrustThicknessMap[under[i]]);
             if (IsContinental(state, src[i]))
                 uplift[i] = (float)(OCEANIC_OVERLAP_UPLIFT_PER_MA * elapsedMa);
         });
@@ -458,6 +547,13 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         Resample(state.OrganicCarbonMap, src, 0f);
         Resample(state.PlateMap, src, ushort.MaxValue);
         AssignRiftCells(state.PlateMap, src, gs);
+
+        if (Array.Exists(newSuture, x => x))
+        {
+            var continental = ContinentalMask(state);
+            Belt.Spread(addedCrust, continental, gs, MOUNTAIN_BELT_SIGMA_KM);
+            Belt.Spread(uplift, continental, gs, MOUNTAIN_BELT_SIGMA_KM);
+        }
 
         Parallel.For(0, cc, i =>
         {
@@ -523,6 +619,119 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     }
 
     /// <summary>
+    /// Moving plates on a grid rounds every cell to the nearest place, which splits single cells off
+    /// shelves and leaves holes behind. This mends the tears below sea level with a median filter,
+    /// which keeps the edges of shelves. Crust is conserved and only moves to adjoining cells.
+    /// </summary>
+    internal static void SmoothSeaFloor(SimulationState state, double deltaMa)
+    {
+        var gs = state.GridSize;
+        var crust = state.CrustThicknessMap;
+        var before = (float[])crust.Clone();
+        var share = (float)(1 - Math.Exp(-deltaMa / SHOAL_LIFETIME_MA));
+        var fall = new float[crust.Length]; // thickness that leaves each cell for its neighbours
+        var perWeight = new float[crust.Length];
+        Parallel.For(1, gs - 1, row =>
+        {
+            Span<float> around = stackalloc float[9];
+            // Cells narrow towards the poles, so share out volumes rather than thicknesses.
+            float above = (float)(GridGeometry.RowWeight(row - 1, gs) / GridGeometry.RowWeight(row, gs)),
+                  below = (float)(GridGeometry.RowWeight(row + 1, gs) / GridGeometry.RowWeight(row, gs));
+            for (var col = 0; col < gs; col++)
+            {
+                var i = row * gs + col;
+                if (state.HeightMap[i] >= 0) continue;
+                int west = col == 0 ? gs - 1 : -1, east = col == gs - 1 ? 1 - gs : 1, n = 0;
+                float here = before[i], low = here, high = here;
+                for (var r = i - gs; r <= i + gs; r += gs)
+                {
+                    float a = before[r + west], b = before[r], c = before[r + east];
+                    (around[n], around[n + 1], around[n + 2]) = (a, b, c);
+                    n += 3;
+                    low = Math.Min(low, Math.Min(a, Math.Min(b, c)));
+                    high = Math.Max(high, Math.Max(a, Math.Max(b, c)));
+                }
+                if (high - low < 1) continue;
+                var total = (Weight(around[0]) + Weight(around[1]) + Weight(around[2])) * above
+                            + Weight(around[3]) + Weight(around[5])
+                            + (Weight(around[6]) + Weight(around[7]) + Weight(around[8])) * below;
+                around.Sort();
+                var median = around[4];
+                fall[i] = (here - median) * share;
+                perWeight[i] = fall[i] / total;
+            }
+        });
+        Parallel.For(0, gs, row =>
+        {
+            for (var col = 0; col < gs; col++)
+            {
+                var i = row * gs + col;
+                int west = col == 0 ? gs - 1 : -1, east = col == gs - 1 ? 1 - gs : 1;
+                var gained = perWeight[i + west] + perWeight[i + east];
+                if (row > 0) gained += perWeight[i - gs + west] + perWeight[i - gs] + perWeight[i - gs + east];
+                if (row < gs - 1) gained += perWeight[i + gs + west] + perWeight[i + gs] + perWeight[i + gs + east];
+                crust[i] = before[i] - fall[i] + gained * Weight(before[i]);
+            }
+        });
+
+        // Crust returns to the thicker body it was split from, not to open ocean floor.
+        static float Weight(float km) => Math.Max(0, km - GAP_CRUST_KM) + 0.01f;
+    }
+
+    /// <summary>
+    /// Cells within <see cref="RIFT_REACH_KM"/> of sea floor younger than <see cref="RIFT_STRETCHING_MA"/>.
+    /// A continent's edge stretches while the rift beside it is hot; afterwards it cools, stiffens
+    /// and keeps its shape (McKenzie, 1978).
+    /// </summary>
+    private static bool[] NearYoungRifts(SimulationState state, double timeMa)
+    {
+        var gs = state.GridSize;
+        var near = new bool[state.CellCount];
+        Parallel.For(0, near.Length, i =>
+            near[i] = state.CrustThicknessMap[i] < 10 && timeMa - state.RockAgeMap[i] < RIFT_STRETCHING_MA);
+        // Widen north-south row by row, then along each row by the same distance in km.
+        var northKm = Math.PI * GridGeometry.EarthRadiusKm / gs;
+        var rows = (int)Math.Ceiling(RIFT_REACH_KM / northKm);
+        var wide = new bool[near.Length];
+        Parallel.For(0, gs, col =>
+        {
+            var until = -1;
+            for (var row = 0; row < gs; row++) Mark(row);
+            until = -1;
+            for (var row = gs - 1; row >= 0; row--) MarkUp(row);
+
+            void Mark(int row)
+            {
+                if (near[row * gs + col]) until = row + rows;
+                if (until >= row) wide[row * gs + col] = true;
+            }
+            void MarkUp(int row)
+            {
+                if (near[row * gs + col]) until = gs - 1 - row + rows;
+                if (until >= gs - 1 - row) wide[row * gs + col] = true;
+            }
+        });
+        Parallel.For(0, gs, row =>
+        {
+            var cols = Math.Min(gs / 2, (int)Math.Ceiling(RIFT_REACH_KM / (2 * northKm * GridGeometry.RowWeight(row, gs))));
+            int start = row * gs, left = int.MinValue / 2;
+            // Twice round, so that the reach also crosses the date line.
+            for (var k = 0; k < 2 * gs; k++)
+            {
+                if (wide[start + k % gs]) left = k;
+                near[start + k % gs] = k - left <= cols;
+            }
+            var right = int.MaxValue / 2;
+            for (var k = 2 * gs - 1; k >= 0; k--)
+            {
+                if (wide[start + k % gs]) right = k;
+                if (k < gs && right - k <= cols) near[start + k] = true;
+            }
+        });
+        return near;
+    }
+
+    /// <summary>
     /// Let weak crust flow sideways: crust above <see cref="SPREADING_CRUST_KM"/> into thinner
     /// neighbours, and continental edges steeper than <see cref="ContinentShaper.MarginCrust"/>
     /// (times <see cref="TORN_MARGIN_STEEPNESS"/>) out over the sea floor, which gives the coasts
@@ -530,7 +739,8 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     /// overlap returns as they widen again, and plateaus sink back instead of staying at full
     /// height for ever.
     /// </summary>
-    internal static void SpreadThickCrust(SimulationState state, double deltaMa)
+    /// <param name="rifting">Cells warm enough from a rift to stretch; null for all.</param>
+    internal static void SpreadThickCrust(SimulationState state, double deltaMa, bool[]? rifting = null)
     {
         var gs = state.GridSize;
         var crust = state.CrustThicknessMap;
@@ -550,15 +760,19 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
                     for (var dr = -1; dr <= 1; dr++)
                     {
                         if (row + dr < 0 || row + dr >= gs) continue;
-                        // Both cells of a pair must use the same distance, or volume would leak.
+                        // Both cells of a pair must use the same distance and trade the same volume,
+                        // so each divides by its own width.
                         var eastKm = 2 * northKm * GridGeometry.RowWeight(dr < 0 ? row - 1 : row, gs);
+                        var width = GridGeometry.RowWeight(row, gs);
+                        var perArea = (float)((width + GridGeometry.RowWeight(row + dr, gs)) / (2 * width));
                         for (var dc = -1; dc <= 1; dc++)
                         {
                             if (dr == 0 && dc == 0) continue;
                             var there = before[(row + dr) * gs + (col + dc + gs) % gs];
                             if (here < PlateAdvector.ContinentalCrustKm && there < PlateAdvector.ContinentalCrustKm) continue;
                             var km = Math.Sqrt(dr * dr * northKm * northKm + dc * dc * eastKm * eastKm);
-                            change += Flow(here, there, (float)(km * TORN_MARGIN_STEEPNESS));
+                            var stretches = rifting == null || (rifting[i] && rifting[(row + dr) * gs + (col + dc + gs) % gs]);
+                            change += perArea * Flow(here, there, (float)(km * TORN_MARGIN_STEEPNESS), stretches);
                         }
                     }
                     if (change != 0) crust[i] = here + change;
@@ -570,9 +784,10 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         Parallel.For(0, crust.Length, i => crust[i] = Math.Min(crust[i], MAX_CRUST_KM));
 
         // Net gain from one neighbour: excess runs from the thicker side to the thinner.
-        float Flow(float here, float there, float km)
+        float Flow(float here, float there, float km, bool stretches)
         {
             var change = Math.Max(0, there - SPREADING_CRUST_KM) - Math.Max(0, here - SPREADING_CRUST_KM);
+            if (!stretches) return share * change;
             // Two cells on a settled margin are as far apart as their thicknesses say. If they are
             // nearer, the edge is too steep. Sea floor counts as the outer edge.
             var apart = Math.Abs(ContinentShaper.MarginDistanceKm(there) - ContinentShaper.MarginDistanceKm(here));
@@ -606,6 +821,8 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     private void ProcessConvergent(List<BoundaryCell> boundaries, double deltaMa, double timeMa, SimulationState state)
     {
         HashSet<(int, int)>? colliding = null;
+        // Melt per km of trench, over the mean width of a cell (cells are 1 to 2 rows wide).
+        var arcGrowth = ARC_PRODUCTION_KM2_PER_MA / (1.5 * Math.PI * GridGeometry.EarthRadiusKm / state.GridSize);
         foreach (var b in boundaries)
         {
             if (b.Type != BoundaryType.CONVERGENT) continue;
@@ -615,8 +832,7 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
 
             if (bothContinental)
             {
-                Uplift(state, ci, COLLISION_UPLIFT_PER_MA * deltaMa * b.RelativeSpeed);
-                // Crust thickens where the plates overlap (see AdvectPlates), so none is added here.
+                // The belt rises in ProcessTick; crust thickens where the plates overlap, in AdvectPlates.
                 state.SutureMap[ci] = 1;
                 Stratigraphy.ApplyDeformation(ci, 2 * deltaMa, 0, DeformationType.FOLDED);
             }
@@ -624,16 +840,13 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
             {
                 if (IsSubducting(state, b))
                 {
-                    state.HeightMap[ci] = Math.Max(MIN_TRENCH_DEPTH_M, state.HeightMap[ci] - (float)(50 * deltaMa));
-                    // Thicker crust is not consumed here; see AdvectPlates.
-                    if (state.CrustThicknessMap[ci] <= GAP_CRUST_KM)
-                        state.CrustThicknessMap[ci] = Math.Max(3, state.CrustThicknessMap[ci] - (float)(0.5 * deltaMa));
+                    state.HeightMap[ci] = Math.Max(MIN_TRENCH_DEPTH_M, state.HeightMap[ci] - (float)(TRENCH_PULL_PER_MA * deltaMa));
                 }
-                else if (state.CrustThicknessMap[ci] < MATURE_ARC_CRUST_KM)
+                else if (ArcLimit(state.CrustThicknessMap[ci]) is var limit && state.CrustThicknessMap[ci] < limit)
                 {
                     // Melt above the sinking slab builds new crust, replacing what subduction recycles.
-                    state.CrustThicknessMap[ci] = Math.Min(MATURE_ARC_CRUST_KM,
-                        state.CrustThicknessMap[ci] + (float)(ARC_GROWTH_KM_PER_MA * deltaMa * b.RelativeSpeed));
+                    state.CrustThicknessMap[ci] = Math.Min(limit,
+                        state.CrustThicknessMap[ci] + (float)(arcGrowth * deltaMa * b.RelativeSpeed));
                     if (IsContinental(state, ci) && state.RockTypeMap[ci] == (byte)RockType.IGN_BASALT)
                         state.RockTypeMap[ci] = (byte)RockType.IGN_ANDESITE;
                 }
@@ -703,8 +916,8 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         foreach (var b in boundaries)
         {
             if (b.Type != BoundaryType.DIVERGENT) continue;
-            var thinning = 0.3 * deltaMa * b.RelativeSpeed;
-            state.CrustThicknessMap[b.CellIndex] = Math.Max(3, state.CrustThicknessMap[b.CellIndex] - (float)thinning);
+            // Stretching spreads crust without destroying any: SpreadThickCrust thins the torn edges
+            // and carries the crust out over the new sea floor.
             if (!(state.CrustThicknessMap[b.CellIndex] < 10)) continue;
             state.RockTypeMap[b.CellIndex] = (byte)RockType.IGN_BASALT;
             state.RockAgeMap[b.CellIndex] = (float)timeMa;
@@ -860,68 +1073,126 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     }
 
     /// <summary>
-    /// Apply isostatic equilibrium adjustment to height.
-    /// When a <see cref="GpuComputeService"/> is available the ILGPU kernel is used (GPU or
-    /// multi-threaded CPU via ILGPU).  Otherwise falls back to SIMD + Parallel.For.
-    /// Equilibrium: eq = crust * 1000 * (1 − ISOSTATIC_RATIO) + ISOSTATIC_DATUM_M
-    /// height_new  = height * (1 − relax) + eq * relax
+    /// Depth (m) of ocean floor by age: about 2,600 m at a ridge, deepening as the plate cools and
+    /// levelling off near 5,650 m (Stein and Stein, 1992).
     /// </summary>
-    private void ApplyIsostasy(SimulationState state, double deltaMa)
+    internal static double OceanDepth(double ageMa)
     {
-        var relaxF  = (float)Math.Min(1, 0.1 * deltaMa);
-        var factor  = (float)(1000.0 * (1 - ISOSTATIC_RATIO));
-        const float offset = ISOSTATIC_DATUM_M;
+        ageMa = Math.Max(0, ageMa);
+        return ageMa < 20 ? 2600 + 365 * Math.Sqrt(ageMa) : 5651 - 2473 * Math.Exp(-0.0278 * ageMa);
+    }
 
-        if (gpu != null)
+    /// <summary>
+    /// How far (m) each cell floats above or below <see cref="EquilibriumHeight"/>: ocean floor sinks
+    /// as it ages, and sea level stands where the basins hold exactly the planet's water. Young
+    /// floor or large continents leave less room, so the sea rises over the land, as it did in the
+    /// Cretaceous.
+    /// </summary>
+    private void UpdateOceanFloor(SimulationState state, double timeMa)
+    {
+        var gs = state.GridSize;
+        if (_thermalOffset.Length != state.CellCount) _thermalOffset = new float[state.CellCount];
+        // Until plates carry the heat away, lava keeps renewing the floor (Moore and Webb, 2013), so
+        // it never gets old and deep.
+        var oldest = RESURFACING_AGE_MA / Math.Max(1e-9, 1 - GetPlateMobilityFactor(timeMa));
+        // Area by height, in bins of a few metres. Fixed blocks of rows keep the sums repeatable.
+        const int Blocks = 16, Bins = 2048;
+        const double Lowest = -8000, BinM = 5;
+        var areas = new double[Blocks][];
+        Parallel.For(0, Blocks, block =>
         {
-            try
+            var area = areas[block] = new double[Bins];
+            for (var row = block * gs / Blocks; row < (block + 1) * gs / Blocks; row++)
             {
-                // ── GPU / ILGPU path ──────────────────────────────────────────
-                gpu.ApplyIsostasy(state.HeightMap, state.CrustThicknessMap, relaxF, factor, offset);
-                return;
-            }
-            catch (Exception ex)
-            {
-                // GPU isostasy failed — fall through to CPU path
-                System.Diagnostics.Debug.WriteLine($"[TectonicEngine] GPU isostasy failed: {ex.Message}");
-            }
-        }
-
-        // ── CPU SIMD + Parallel.For fallback ─────────────────────────────
-        var cc = state.CellCount;
-        var vRelax     = new Vector<float>(relaxF);
-        var vRelaxComp = new Vector<float>(1f - relaxF);
-        var vFactor    = new Vector<float>(factor);
-        var vOffset    = new Vector<float>(offset);
-        var height     = state.HeightMap;
-        var crust      = state.CrustThicknessMap;
-        var vLen       = Vector<float>.Count; // typically 8 on AVX2
-
-        Parallel.For(0, (cc + vLen - 1) / vLen, chunk =>
-        {
-            var start = chunk * vLen;
-            var end   = Math.Min(start + vLen, cc);
-            var len   = end - start;
-
-            if (len == vLen)
-            {
-                var vCrust = new Vector<float>(crust, start);
-                var vH     = new Vector<float>(height, start);
-                var vEq    = vCrust * vFactor + vOffset;
-                var vNew   = vH * vRelaxComp + vEq * vRelax;
-                vNew.CopyTo(height, start);
-            }
-            else
-            {
-                var relax = (double)relaxF;
-                for (var i = start; i < end; i++)
+                var w = GridGeometry.RowWeight(row, gs);
+                for (var i = row * gs; i < (row + 1) * gs; i++)
                 {
-                    var eq = EquilibriumHeight(crust[i]);
-                    height[i] += (float)((eq - height[i]) * relax);
+                    var crust = state.CrustThicknessMap[i];
+                    var share = OceanShare(crust);
+                    _thermalOffset[i] = share <= 0 ? 0
+                        : (float)(-share * (OceanDepth(Math.Min(oldest, timeMa - state.RockAgeMap[i])) + EquilibriumHeight(GAP_CRUST_KM)));
+                    var h = EquilibriumHeight(crust) + _thermalOffset[i];
+                    area[(int)Math.Clamp((h - Lowest) / BinM, 0, Bins - 1)] += w;
                 }
             }
         });
+
+        double total = 0;
+        foreach (var block in areas) foreach (var a in block) total += a;
+        // Fill from the bottom: each step up floods everything that is already under water.
+        double level = Lowest, flooded = 0, left = WATER_LAYER_M * total;
+        for (var bin = 0; bin < Bins; bin++)
+        {
+            foreach (var block in areas) flooded += block[bin];
+            if (flooded * BinM >= left) { level += left / flooded; break; }
+            left -= flooded * BinM;
+            level += BinM;
+        }
+        var seaLevel = (float)level;
+        Parallel.For(0, gs, row =>
+        {
+            for (var i = row * gs; i < (row + 1) * gs; i++) _thermalOffset[i] -= seaLevel;
+        });
     }
+
+    /// <summary>1 for ocean crust, falling to 0 for continental crust.</summary>
+    private static double OceanShare(float crustKm)
+        => Math.Clamp((PlateAdvector.ContinentalCrustKm - crustKm) / (PlateAdvector.ContinentalCrustKm - 10), 0, 1);
+
+    /// <summary>Let every cell settle towards the height at which its crust floats.</summary>
+    private void ApplyIsostasy(SimulationState state, double deltaMa)
+    {
+        var relax = (float)Math.Min(1, 0.1 * deltaMa);
+        var factor = (float)(1000.0 * (1 - ISOSTATIC_RATIO));
+        var height = state.HeightMap;
+        var crust = state.CrustThicknessMap;
+        var gs = state.GridSize;
+        Parallel.For(0, gs, row =>
+        {
+            int i = row * gs, end = i + gs, width = Vector<float>.Count;
+            var (vRelax, vFactor, vDatum) = (new Vector<float>(relax), new Vector<float>(factor), new Vector<float>(ISOSTATIC_DATUM_M));
+            for (; i + width <= end; i += width)
+            {
+                var h = new Vector<float>(height, i);
+                var eq = new Vector<float>(crust, i) * vFactor + vDatum + new Vector<float>(_thermalOffset, i);
+                (h + (eq - h) * vRelax).CopyTo(height, i);
+            }
+            for (; i < end; i++)
+                height[i] += (crust[i] * factor + ISOSTATIC_DATUM_M + _thermalOffset[i] - height[i]) * relax;
+        });
+    }
+
+    /// <summary>
+    /// Rate (m/Ma) at which mountains rise around this step's plate contacts: a broad belt with
+    /// foothills rather than a wall one cell wide.
+    /// </summary>
+    private void UpdateUpliftBelts(SimulationState state, List<BoundaryCell> boundaries)
+    {
+        var gs = state.GridSize;
+        if (_beltUplift.Length != state.CellCount) _beltUplift = new float[state.CellCount];
+        else Array.Clear(_beltUplift);
+        var highest = 0f;
+        foreach (var b in boundaries)
+        {
+            if (b.Type != BoundaryType.CONVERGENT || b.NeighborIndex < 0 || !IsContinental(state, b.CellIndex)) continue;
+            var rate = IsContinental(state, b.NeighborIndex) ? COLLISION_UPLIFT_PER_MA : SUBDUCTION_UPLIFT_PER_MA;
+            _beltUplift[b.CellIndex] = Math.Max(_beltUplift[b.CellIndex], (float)(rate * b.RelativeSpeed));
+            highest = Math.Max(highest, _beltUplift[b.CellIndex]);
+        }
+        _hasUplift = highest > 0;
+        if (!_hasUplift) return;
+
+        var source = (float[])_beltUplift.Clone();
+        Belt.Spread(_beltUplift, ContinentalMask(state), gs, MOUNTAIN_BELT_SIGMA_KM);
+        // Spreading keeps the sum, so restore the height of the crest. Contacts are two cells wide.
+        var rows = MOUNTAIN_BELT_SIGMA_KM * gs / (Math.PI * GridGeometry.EarthRadiusKm);
+        var gain = (float)Math.Max(1, Math.Sqrt(2 * Math.PI) * rows / 2);
+        Parallel.For(0, source.Length, i =>
+            _beltUplift[i] = Math.Min(highest, rows < 1 ? Math.Max(source[i], _beltUplift[i]) : _beltUplift[i] * gain));
+    }
+
+    private static bool[] ContinentalMask(SimulationState state)
+        => Array.ConvertAll(state.CrustThicknessMap, c => c >= PlateAdvector.ContinentalCrustKm);
 
     // ── Plate consolidation: remove lattice-like fragmentation ─────────────────
 
@@ -1028,20 +1299,22 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
 
     /// <summary>
     /// Collisions only ever reduce the number of plates, so without rifting the planet would end
-    /// up as one immobile plate. When fewer than two thirds of the original plates remain, split the
-    /// largest along a wavy line through its centre and send the halves apart.
+    /// up as one immobile plate. A supercontinent, or the largest plate when fewer than two thirds of
+    /// the original ones remain, splits along a wavy line through its centre and the halves part.
     /// </summary>
     private void MaybeBreakUpSupercontinent(SimulationState state, double timeMa)
     {
         if (_initialPlateCount < 6 || timeMa - _lastBreakupMa < MIN_BREAKUP_INTERVAL_MA) return;
         PlateProperties.Update(state, _plates);
         var alive = _plates.Where(p => p.Area > 0).ToList();
-        if (alive.Count == 0 || alive.Count >= _initialPlateCount * 2 / 3) return;
+        if (alive.Count == 0) return;
+        var supercontinent = timeMa - _lastBreakupMa < SUPERCONTINENT_HEATING_MA ? null : FindSupercontinent(state);
+        if (supercontinent == null && alive.Count >= _initialPlateCount * 2 / 3) return;
         var id = FindFreePlateSlot(state);
         if (id < 0) return;
 
-        var parent = alive.MaxBy(p => p.Area)!;
-        var c = UnitVector(parent.CenterLat * DEG2RAD, parent.CenterLon * DEG2RAD);
+        var parent = supercontinent?.plate ?? alive.MaxBy(p => p.Area)!;
+        var c = supercontinent?.centre ?? UnitVector(parent.CenterLat * DEG2RAD, parent.CenterLon * DEG2RAD);
         // Any direction at right angles to the centre: the way the new half will drift.
         var random = UnitVector(Math.Asin(_rng.NextFloat(-1, 1)), _rng.NextFloat(-Math.PI, Math.PI));
         var n = random - c * Vector3D.Dot(random, c);
@@ -1086,6 +1359,27 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         bus.Emit("PLATE_BREAKUP", new { parentPlate = parent.Id, newPlate = id });
     }
 
+    /// <summary>The plate that carries the most continent, with the middle of that continent, if it is large enough to split.</summary>
+    private (PlateInfo plate, Vector3D centre)? FindSupercontinent(SimulationState state)
+    {
+        var gs = state.GridSize;
+        var area = new double[_plates.Count];
+        var middle = new Vector3D[_plates.Count];
+        double total = 0;
+        for (var i = 0; i < state.CellCount; i++)
+        {
+            var w = GridGeometry.RowWeight(i / gs, gs);
+            total += w;
+            int p = state.PlateMap[i];
+            if (p >= area.Length || !IsContinental(state, i)) continue;
+            area[p] += w;
+            middle[p] += UnitVector(RowToLat(i / gs, gs), ColToLon(i % gs, gs)) * w;
+        }
+        var largest = Array.IndexOf(area, area.Max());
+        if (area[largest] < SUPERCONTINENT_FRACTION * total || middle[largest].Length < 1e-6) return null;
+        return (_plates[largest], middle[largest] / middle[largest].Length);
+    }
+
     private static Vector3D ToVector(AngularVelocity av)
         => UnitVector(av.Lat * DEG2RAD, av.Lon * DEG2RAD) * av.Rate;
 
@@ -1100,6 +1394,106 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         };
     }
 
+    /// <summary>Turn each plate towards the rotation at which the forces on it balance.</summary>
+    private void DrivePlates(SimulationState state, List<BoundaryCell> boundaries, double deltaMa, double timeMa)
+    {
+        var balanced = PlateForces.BalancedRotations(state, _plates.Count, boundaries, timeMa);
+        var share = (1 - Math.Exp(-deltaMa / FORCE_RESPONSE_TIME_MA)) * GetPlateMobilityFactor(timeMa);
+        for (var p = 0; p < balanced.Length; p++)
+        {
+            if (balanced[p] is not { } target) continue;
+            var now = ToVector(_plates[p].AngularVelocity);
+            _plates[p].AngularVelocity = ToAngularVelocity(now + (target - now) * share);
+        }
+    }
+
+    /// <summary>
+    /// Start a new trench where the sea floor beside a continent has grown old. Cold floor is denser
+    /// than the mantle below it, and hardly any on Earth gets past 200 Ma before it sinks. The ocean
+    /// breaks away from the continent it was attached to and begins to close: the second half of a
+    /// Wilson cycle.
+    /// </summary>
+    private void MaybeStartSubduction(SimulationState state, double timeMa)
+    {
+        if (timeMa - _lastInitiationMa < MIN_INITIATION_INTERVAL_MA) return;
+        var id = FindFreePlateSlot(state);
+        if (id < 0) return;
+
+        // Old margin cells per plate, weighted by area.
+        var gs = state.GridSize;
+        var oldMargin = new double[_plates.Count];
+        var margins = new List<int>();
+        Span<int> around = stackalloc int[4];
+        for (var i = 0; i < state.CellCount; i++)
+        {
+            if (IsContinental(state, i) || timeMa - state.RockAgeMap[i] < SINKING_AGE_MA) continue;
+            int plate = state.PlateMap[i];
+            var count = GridGeometry.Neighbors4(i, gs, around);
+            for (var k = 0; k < count; k++)
+            {
+                if (state.PlateMap[around[k]] != plate || !IsContinental(state, around[k])) continue;
+                oldMargin[plate] += GridGeometry.RowWeight(i / gs, gs);
+                margins.Add(i);
+                break;
+            }
+        }
+        if (margins.Count == 0) return;
+        var parentId = Array.IndexOf(oldMargin, oldMargin.Max());
+
+        // The ocean basin that holds most of that margin becomes a plate of its own.
+        var basin = new List<int>();
+        double mostMargin = 0;
+        var seen = new bool[state.CellCount];
+        foreach (var start in margins)
+        {
+            if (seen[start] || state.PlateMap[start] != parentId) continue;
+            var cells = new List<int> { start };
+            seen[start] = true;
+            for (var head = 0; head < cells.Count; head++)
+            {
+                var count = GridGeometry.Neighbors4(cells[head], gs, around);
+                for (var k = 0; k < count; k++)
+                {
+                    var n = around[k];
+                    if (seen[n] || state.PlateMap[n] != parentId || IsContinental(state, n)) continue;
+                    seen[n] = true;
+                    cells.Add(n);
+                }
+            }
+            if (cells.Count <= mostMargin) continue;
+            mostMargin = cells.Count;
+            basin = cells;
+        }
+        if (GridGeometry.AreaKm2(basin, gs) < MIN_BASIN_AREA_KM2) return;
+
+        // It sinks first beside its oldest margin, so that is the way it starts to move.
+        var (lat, lon) = GridGeometry.Centroid(basin, gs);
+        var centre = UnitVector(lat * DEG2RAD, lon * DEG2RAD);
+        var inBasin = basin.ToHashSet();
+        var trench = margins.Where(inBasin.Contains).MinBy(i => (state.RockAgeMap[i], i));
+        var target = UnitVector(RowToLat(trench / gs, gs), ColToLon(trench % gs, gs));
+        var axis = Vector3D.Cross(centre, target);
+        if (axis.Length < 1e-6) return;
+        var parent = _plates[parentId];
+        PlacePlate(new PlateInfo
+        {
+            Id = id, IsOceanic = true, Area = parent.Area * basin.Count / Math.Max(1, state.PlateMap.Count(p => p == parentId)),
+            CenterLat = lat, CenterLon = lon,
+            AngularVelocity = ToAngularVelocity(ToVector(parent.AngularVelocity) + axis / axis.Length * INITIATION_RATE),
+        });
+        foreach (var i in basin) state.PlateMap[i] = (ushort)id;
+        _lastInitiationMa = timeMa;
+
+        eventLog.Record(new GeoLogEntry
+        {
+            TimeMa = timeMa,
+            Type = "SUBDUCTION_INITIATION",
+            Description = $"Old sea floor broke away from plate {parentId} and began to sink, forming plate {id}",
+            Location = new LatLon(lat, lon),
+        });
+        bus.Emit("SUBDUCTION_INITIATION", new { parentPlate = parentId, newPlate = id });
+    }
+
     /// <summary>Colliding continents resist: draw both plates towards their shared mean motion.</summary>
     private void BrakeCollision(int plate1, int plate2, double deltaMa)
     {
@@ -1110,18 +1504,6 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         var keep = Math.Exp(-deltaMa / COLLISION_BRAKING_TIME_MA);
         a.AngularVelocity = ToAngularVelocity(mean + (va - mean) * keep);
         b.AngularVelocity = ToAngularVelocity(mean + (vb - mean) * keep);
-    }
-
-    private readonly record struct Vector3D(double X, double Y, double Z)
-    {
-        public double Length => Math.Sqrt(X * X + Y * Y + Z * Z);
-        public static double Dot(Vector3D a, Vector3D b) => a.X * b.X + a.Y * b.Y + a.Z * b.Z;
-        public static Vector3D Cross(Vector3D a, Vector3D b)
-            => new(a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X);
-        public static Vector3D operator +(Vector3D a, Vector3D b) => new(a.X + b.X, a.Y + b.Y, a.Z + b.Z);
-        public static Vector3D operator -(Vector3D a, Vector3D b) => new(a.X - b.X, a.Y - b.Y, a.Z - b.Z);
-        public static Vector3D operator *(Vector3D a, double k) => new(a.X * k, a.Y * k, a.Z * k);
-        public static Vector3D operator /(Vector3D a, double k) => a * (1 / k);
     }
 
     private static Vector3D UnitVector(double lat, double lon)
@@ -1232,7 +1614,6 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         {
             if (state.RockTypeMap[i] != (byte)RockType.IGN_BASALT) continue;
             if (state.CrustThicknessMap[i] > 10f) continue;
-            if (state.HeightMap[i] > -2000f) continue;
             if (Math.Abs(state.RockAgeMap[i] - timeMa) > MaxRiftAge) continue;
 
             // Must be at or near a boundary
@@ -1354,13 +1735,14 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         List<PlateInfo> Plates, List<HotspotInfo> Hotspots, AtmosphericComposition Atmosphere,
         ulong[] Rng, double Accumulator, double[] PendingAngles, double PendingMa, long AdvectionSteps,
         int InitialPlateCount, double? LastBreakupMa, double? LastNucleationMa, bool OnsetApplied,
-        Dictionary<long, double> CollisionDurations);
+        Dictionary<long, double> CollisionDurations, double? LastInitiationMa = null);
 
     public TickState CaptureTickState() => new(
         _plates, _hotspots, _atmosphere, _rng.GetState(), _accumulator, _pendingAngles, _pendingMa,
         _advectionSteps, _initialPlateCount, double.IsFinite(_lastBreakupMa) ? _lastBreakupMa : null,
         double.IsFinite(_lastNucleationMa) ? _lastNucleationMa : null,
-        _onsetCrustTransitionApplied, _collisionDurations);
+        _onsetCrustTransitionApplied, _collisionDurations,
+        double.IsFinite(_lastInitiationMa) ? _lastInitiationMa : null);
 
     public void RestoreTickState(TickState s)
     {
@@ -1380,6 +1762,7 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         _initialPlateCount = s.InitialPlateCount;
         _lastBreakupMa = s.LastBreakupMa ?? double.NegativeInfinity;
         _lastNucleationMa = s.LastNucleationMa ?? double.NegativeInfinity;
+        _lastInitiationMa = s.LastInitiationMa ?? double.NegativeInfinity;
         _onsetCrustTransitionApplied = s.OnsetApplied;
         _collisionDurations.Clear();
         foreach (var (k, v) in s.CollisionDurations) _collisionDurations[k] = v;

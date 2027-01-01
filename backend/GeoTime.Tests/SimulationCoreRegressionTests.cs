@@ -281,8 +281,14 @@ public class SimulationCoreRegressionTests
     public void ZonalPrecipitation_HasWetAndDryBelts()
     {
         double Belt(int from, int to) => Enumerable.Range(from, to - from).Average(l => WeatherEngine.ZonalPrecipitation(l));
-        Assert.True(Belt(0, 8) > 2 * Belt(20, 33));
-        Assert.True(Belt(42, 55) > 1.5 * Belt(20, 33));
+        // Observed zonal means (GPCP): about 1900, 700 and 900 mm/yr, and 980 over the globe.
+        Assert.InRange(Belt(0, 8), 1500, 2000);
+        Assert.InRange(Belt(20, 33), 600, 850);
+        Assert.InRange(Belt(42, 55), 800, 1000);
+        Assert.True(Belt(42, 55) > 1.1 * Belt(20, 33));
+        var globe = Enumerable.Range(0, 90).Sum(l => WeatherEngine.ZonalPrecipitation(l + 0.5) * Math.Cos((l + 0.5) * Math.PI / 180))
+                    / Enumerable.Range(0, 90).Sum(l => Math.Cos((l + 0.5) * Math.PI / 180));
+        Assert.InRange(globe, 850, 1060);
         Assert.True(Belt(42, 55) > 2 * Belt(75, 90));
         for (var lat = -90.0; lat < 90; lat += 0.5)
             Assert.True(Math.Abs(WeatherEngine.ZonalPrecipitation(lat + 0.5) - WeatherEngine.ZonalPrecipitation(lat)) < 120, $"jump at {lat}");

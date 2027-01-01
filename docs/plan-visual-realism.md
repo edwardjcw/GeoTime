@@ -1,6 +1,6 @@
 # Plan: a planet that looks true to life
 
-Status, 2027-01-01: R0, R1 and R2 are implemented (results and shortfalls in [`status.md`](status.md)). R3 to R7 are proposed.
+Status, 2027-01-01: R0 to R3 are implemented (results and shortfalls in [`status.md`](status.md)). R4 to R7 are proposed.
 
 ![Before, after R1 and after R2](images/visual-realism-r0-r2.png)
 
