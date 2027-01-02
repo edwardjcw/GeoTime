@@ -26,14 +26,14 @@ GeoTime uses a client-server architecture where all computation-heavy simulation
 - **Volcanism**: Stratovolcanoes, shield volcanoes, submarine volcanism with eruption scaling
 - **Stratigraphy**: Per-cell 64-layer geological stacks recording rock type, age, and deformation
 - **Surface Processes**: D4 stream-power fluvial erosion, glacial erosion with ELA, aeolian/chemical weathering, USDA soil orders
-- **Climate System**: 3-cell atmospheric circulation, Milankovitch cycles, greenhouse forcing, ice-albedo feedback
+- **Climate System**: 3-cell atmospheric circulation, a brightening Sun, days that lengthen, ice ages that come and go with the orbit, CO₂ and methane greenhouse, ice-albedo feedback, heat from ocean gyres, and CO₂ held in balance by volcanoes and weathering rock
 - **Weather**: Frontal systems, tropical cyclones, orographic precipitation, 10 cloud genera
 - **Vegetation**: Miami Model NPP, biomass accumulation, stochastic forest fires, albedo feedback
 - **Biomatter**: Simple non-plant organisms (microbes, plankton, reef builders) driving ocean chemistry, biogenic sedimentation, atmospheric O₂/CH₄, and petroleum source rocks (feature-flagged)
 - **Cross-Section Viewer**: Interactive great-circle cross-sections with split-scale rendering
 - **Geological Descriptions**: Context-backed descriptions with streaming-first UI and batch fallback
 - **Performance**: Adaptive tick rate, deterministic seeded PRNG, CPU/GPU compute paths
-- **Globe**: Land coloured by climate and plants, rivers and lakes from simulated flow, sea colour from depth, clouds from simulated cover, and continuous zoom from orbit to eye height. Detail finer than the simulation grid is decoration
+- **Globe**: Land coloured by climate and plants, rivers and lakes from simulated flow, sea colour from depth, clouds from simulated cover that drift with the wind, air and sea that change colour with age, and continuous zoom from orbit to eye height. Detail finer than the simulation grid is invented, but follows the simulated rock, soil, ice, sand and rivers
 - **UI**: Globe viewport, collapsible sidebar, layer overlays, geological timeline, inspect panel, URL seed sharing
 
 ## Research

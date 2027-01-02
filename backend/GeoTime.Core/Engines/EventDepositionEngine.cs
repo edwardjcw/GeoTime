@@ -14,9 +14,8 @@ namespace GeoTime.Core.Engines;
 /// Rules applied per event type:
 /// <list type="bullet">
 /// <item><term>IMPACT</term><description>
-///   Deposits <see cref="LayerEventType.ImpactEjecta"/> in all cells within
-///   <c>ejectaRadiusKm</c> (default 2000 km) using 1/r² thickness falloff, and a
-///   thin global layer (1 m) in every other cell.
+///   Deposits <see cref="LayerEventType.ImpactEjecta"/> in and around the crater, thinning with the
+///   cube of distance. The greatest impacts also leave a film of dust everywhere.
 /// </description></item>
 /// <item><term>VOLCANIC_ERUPTION (VEI ≥ 8 — flood basalt)</term><description>
 ///   Deposits <see cref="LayerEventType.VolcanicAsh"/> around the source. An eruption of
@@ -44,20 +43,21 @@ namespace GeoTime.Core.Engines;
 /// </remarks>
 public sealed class EventDepositionEngine
 {
-    /// <summary>Default radius within which impact ejecta are deposited at full thickness.</summary>
-    public const double DefaultEjectaRadiusKm = 2000.0;
-
     /// <summary>Planet radius used for great-circle distance calculations.</summary>
     private const double PlanetRadiusKm = CrossSectionEngine.EARTH_RADIUS_KM;
 
     // ── Impact ejecta parameters ──────────────────────────────────────────────
-    /// <summary>Maximum ejecta thickness in metres at the impact site.</summary>
-    private const double MaxImpactEjectaThicknessM = 50.0;
+    /// <summary>Crater width (km) of an impact whose event does not say.</summary>
+    private const double DefaultCraterKm = 150;
+    /// <summary>Share of a crater's depth that broken and melted rock fills again.</summary>
+    private const double FallbackShare = 0.3;
+    /// <summary>Dust (m) that the greatest impacts leave all over the planet, such as the iridium clay of 66 Ma ago.</summary>
+    private const double GlobalDustM = 0.01;
 
-    /// <summary>Isotope anomaly fraction in proximal ejecta (within ejecta radius).</summary>
+    /// <summary>Isotope anomaly fraction in ejecta beds near a crater.</summary>
     private const float ProximalIsotopeAnomaly = 0.5f;
 
-    /// <summary>Isotope anomaly fraction in distal (global thin) ejecta layer.</summary>
+    /// <summary>Isotope anomaly fraction in the dust that settles everywhere.</summary>
     private const float DistalIsotopeAnomaly = 0.05f;
 
     // ── Volcanic deposition parameters ────────────────────────────────────────
@@ -158,37 +158,36 @@ public sealed class EventDepositionEngine
     {
         var srcLat = (double)evt.Location!.Value.Lat;
         var srcLon = (double)evt.Location!.Value.Lon;
-        const double ejectaRadius = DefaultEjectaRadiusKm;
+        var widthKm = evt.SizeKm ?? DefaultCraterKm;
+        var radius = widthKm / 2;
+        var rim = ImpactEngine.RimM(widthKm);
+        var depth = ImpactEngine.DepthKm(widthKm) * 1000;
+        // Dust from the greatest impacts settles everywhere; about one in 100 Ma is that large.
+        var global = widthKm >= ImpactEngine.WidthOncePer(100, timeMa);
 
-        Parallel.For(0, n, i =>
+        var near = ImpactEngine.EjectaReach * radius / (Math.PI * PlanetRadiusKm / gs); // rows
+        var centre = (90 - srcLat) / 180 * gs;
+        int first = global ? 0 : Math.Max(0, (int)(centre - near) - 1), last = global ? gs : Math.Min(gs, (int)(centre + near) + 2);
+        Parallel.For(first * gs, last * gs, i =>
         {
             var (lat, lon) = CellToLatLon(i, gs);
-            var distKm = GreatCircleKm(srcLat, srcLon, lat, lon);
-
-            float thick;
-            if (distKm < 1.0)
+            var r = GreatCircleKm(srcLat, srcLon, lat, lon) / radius;
+            // Broken and melted rock fills part of the bowl; outside it the blanket thins out quickly.
+            var thick = r < 1 ? depth * FallbackShare : rim / (r * r * r);
+            if (r >= ImpactEngine.EjectaReach)
             {
-                thick = (float)MaxImpactEjectaThicknessM;
+                if (!global) return;
+                thick = GlobalDustM;
             }
-            else if (distKm <= ejectaRadius)
-            {
-                var r = distKm / ejectaRadius;
-                thick = (float)(MaxImpactEjectaThicknessM / (r * r + 1.0));
-            }
-            else
-            {
-                thick = 1.0f; // thin global distal layer
-            }
-
             stratigraphy.PushLayer(i, new StratigraphicLayer
             {
-                RockType    = RockType.SED_CONGLOMERATE,
+                RockType    = thick > 1 ? RockType.SED_BRECCIA : RockType.SED_CONGLOMERATE,
                 AgeDeposited = timeMa,
                 Thickness    = thick,
                 EventType    = LayerEventType.ImpactEjecta,
                 EventId      = evt.Type,
-                IsotopeAnomaly = distKm <= ejectaRadius ? ProximalIsotopeAnomaly : DistalIsotopeAnomaly,
-                IsGlobal     = true,
+                IsotopeAnomaly = thick > 1 ? ProximalIsotopeAnomaly : DistalIsotopeAnomaly,
+                IsGlobal     = global,
             });
         });
     }

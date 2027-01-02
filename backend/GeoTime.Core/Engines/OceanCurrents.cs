@@ -112,6 +112,24 @@ public static class OceanCurrents
     }
 
     /// <summary>
+    /// Ocean basins along one row as (first column, width in cells), from shore to shore. Water flows
+    /// round islands, so land narrower than a continent does not end one. A row without a shore has none:
+    /// there the water circles the planet, as round Antarctica.
+    /// </summary>
+    public static IEnumerable<(int start, int width)> Basins(float[] height, int gs, int row, double leastWidth)
+    {
+        var cellKm = 2 * Math.PI * GridGeometry.EarthRadiusKm * GridGeometry.RowWeight(row, gs) / gs;
+        var line = new float[gs];
+        for (var col = 0; col < gs; col++) line[col] = -height[row * gs + col]; // land and sea swapped
+        var islands = SeaStretches(line, gs, 0);
+        for (var col = 0; col < gs; col++) line[col] = height[row * gs + col];
+        foreach (var (start, width) in islands)
+            if (width < gs && width * cellKm < MinLandWidthKm)
+                for (var k = 0; k < width; k++) line[(start + k) % gs] = -1;
+        return SeaStretches(line, gs, 0).Where(s => s.width < gs && s.width >= leastWidth);
+    }
+
+    /// <summary>
     /// Continuous sea stretches along one row as (first column, width in cells), widest first.
     /// A row with no land gives one stretch of the full width.
     /// </summary>

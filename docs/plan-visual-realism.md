@@ -1,6 +1,6 @@
 # Plan: a planet that looks true to life
 
-Status, 2027-01-02: R0 to R7 are implemented. Results and shortfalls are in [`status.md`](status.md).
+Status, 2027-01-02: R0 to R7 are implemented, and so is the follow-up on their main limits ("Deep Time" in the status file). Results and shortfalls are in [`status.md`](status.md).
 
 ![Before, after R1 and after R2](images/visual-realism-r0-r2.png)
 

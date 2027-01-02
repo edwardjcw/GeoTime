@@ -64,7 +64,7 @@ public sealed class FeatureDetectorService
         DetectMountainRanges(state, registry, currentTick);
         DetectBoundaryFeatures(state, plates, registry, currentTick);
         DetectHotspotChains(hotspots, registry, currentTick);
-        DetectImpactBasins(eventList, registry, currentTick);
+        DetectImpactBasins(eventList, registry, currentTick, timeMa);
 
         // Phase L3: hydrological and atmospheric feature detection.
         // Also populates state.RiverChannelMap for the ErosionEngine.
@@ -558,20 +558,24 @@ public sealed class FeatureDetectorService
 
     // ── Impact Basins ─────────────────────────────────────────────────────────
 
-    private void DetectImpactBasins(IEnumerable<GeoLogEntry> events, FeatureRegistry registry, long tick)
+    /// <summary>Plates carry craters away from where they fell, so only young ones (Ma) are marked.</summary>
+    private const double FreshCraterMa = 10;
+
+    private void DetectImpactBasins(IEnumerable<GeoLogEntry> events, FeatureRegistry registry, long tick, double nowMa)
     {
-        int basinIdx = 0;
-        foreach (var e in events.Where(ev => ev.Type == "IMPACT" && ev.Location.HasValue))
+        foreach (var e in events.Where(ev => ev.Type == "IMPACT" && ev.Location.HasValue && nowMa - ev.TimeMa <= FreshCraterMa))
         {
             var loc = e.Location!.Value;
+            // Numbered by time, so a crater keeps its name when older ones drop out.
+            var basinIdx = (int)Math.Abs(Math.Round(e.TimeMa * 10));
+            while (registry.Features.ContainsKey(MakeId(FeatureType.ImpactBasin, basinIdx))) basinIdx++;
             var id = MakeId(FeatureType.ImpactBasin, basinIdx);
             var name = FeatureNameGenerator.Generate(_planetSeed, FeatureType.ImpactBasin, basinIdx);
             var snap = new FeatureSnapshot(tick, long.MaxValue, name,
-                (float)loc.Lat, (float)loc.Lon, 0f, FeatureStatus.Active, null, null, null);
+                (float)loc.Lat, (float)loc.Lon, (float)(Math.PI / 4 * Math.Pow(e.SizeKm ?? 0, 2)), FeatureStatus.Active, null, null, null);
             var feature = new DetectedFeature { Id = id, Type = FeatureType.ImpactBasin };
             feature.History.Add(snap);
             registry.Features[id] = feature;
-            basinIdx++;
         }
     }
 

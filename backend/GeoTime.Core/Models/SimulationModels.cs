@@ -305,4 +305,6 @@ public sealed class GeoLogEntry
     public LatLon? Location { get; set; }
     /// <summary>Event magnitude in [0, 1] where the source engine provides one.</summary>
     public double? Intensity { get; set; }
+    /// <summary>Width (km) of what the event left, such as a crater.</summary>
+    public double? SizeKm { get; set; }
 }

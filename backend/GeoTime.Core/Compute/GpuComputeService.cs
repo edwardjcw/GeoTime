@@ -48,15 +48,6 @@ public sealed class GpuComputeService : IDisposable
         ArrayView<float>,              // windU
         ArrayView<float>,              // windV
         int> _computeWindsKernel;      // gridSize
-    private readonly Action<Index1D,
-        ArrayView<float>,              // iceThickness
-        ArrayView<float>,              // heightMap
-        ArrayView<float>,              // temperatureMap
-        float,                         // ela
-        float,                         // deltaMa
-        float,                         // glaciationTemp
-        float,                         // accumRate
-        float> _iceThicknessKernel;    // ablationRate
 
     /// <summary>Human-readable compute device description for the UI.</summary>
     public ComputeInfo Info { get; }
@@ -183,11 +174,6 @@ public sealed class GpuComputeService : IDisposable
             .LoadAutoGroupedStreamKernel<Index1D,
                 ArrayView<float>, ArrayView<float>, int>(
                 ComputeWindsKernel);
-        _iceThicknessKernel = _accelerator
-            .LoadAutoGroupedStreamKernel<Index1D,
-                ArrayView<float>, ArrayView<float>, ArrayView<float>,
-                float, float, float, float, float>(
-                IceThicknessKernel);
     }
 
     /// <summary>
@@ -459,75 +445,6 @@ public sealed class GpuComputeService : IDisposable
             System.Diagnostics.Debug.WriteLine($"GPU compute winds failed: {ex.Message}");
             throw new InvalidOperationException(
                 $"GPU compute winds failed (accelerator: {Info.AcceleratorType}). " +
-                "This may indicate a GPU driver issue or incompatible accelerator state.",
-                ex);
-        }
-    }
-
-    // ── Ice thickness kernel ─────────────────────────────────────────────────
-
-    /// <summary>
-    /// ILGPU kernel: per-cell ice accumulation/ablation.
-    /// Independent per cell — erosion/moraine remain on CPU.
-    /// </summary>
-    static void IceThicknessKernel(
-        Index1D idx,
-        ArrayView<float> iceThickness,
-        ArrayView<float> heightMap,
-        ArrayView<float> temperatureMap,
-        float ela,
-        float deltaMa,
-        float glaciationTemp,
-        float accumRate,
-        float ablationRate)
-    {
-        float h = heightMap[idx];
-        float temp = temperatureMap[idx];
-        float ice = iceThickness[idx];
-
-        if (h > ela && temp < glaciationTemp)
-        {
-            ice += accumRate * (glaciationTemp - temp) * deltaMa;
-        }
-        else if (ice > 0f)
-        {
-            ice -= ablationRate * XMath.Max(0f, temp - glaciationTemp) * deltaMa;
-            if (ice < 0f) ice = 0f;
-        }
-
-        iceThickness[idx] = ice;
-    }
-
-    /// <summary>
-    /// Run the ice thickness update kernel over the entire map.
-    /// </summary>
-    public void UpdateIceThickness(float[] iceThickness, float[] heightMap,
-        float[] temperatureMap, float ela, float deltaMa,
-        float glaciationTemp, float accumRate, float ablationRate)
-    {
-        using var gate = _gate.EnterScope();
-        var cc = iceThickness.Length;
-        using var iceBuf  = _accelerator.Allocate1D<float>(cc);
-        using var hBuf    = _accelerator.Allocate1D<float>(cc);
-        using var tBuf    = _accelerator.Allocate1D<float>(cc);
-
-        try
-        {
-            iceBuf.CopyFromCPU(iceThickness);
-            hBuf.CopyFromCPU(heightMap);
-            tBuf.CopyFromCPU(temperatureMap);
-
-            _iceThicknessKernel(cc, iceBuf.View, hBuf.View, tBuf.View,
-                ela, deltaMa, glaciationTemp, accumRate, ablationRate);
-            _accelerator.Synchronize();
-
-            iceBuf.CopyToCPU(iceThickness);
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine($"GPU ice thickness failed: {ex.Message}");
-            throw new InvalidOperationException(
-                $"GPU ice thickness computation failed (accelerator: {Info.AcceleratorType}). " +
                 "This may indicate a GPU driver issue or incompatible accelerator state.",
                 ex);
         }

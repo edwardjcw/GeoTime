@@ -329,11 +329,11 @@ public class SimulationCoreRegressionTests
         ClimateResult Run(float startTemp, double co2)
         {
             var state = MakeState(gs, (_, c) => c < 10 ? 300f : -3000f, temp: startTemp);
-            var atmo = new AtmosphericComposition { N2 = 0.78, O2 = 0.21, CO2 = co2 };
+            var atmo = new AtmosphericComposition { N2 = 0.78, O2 = 0.21, CO2 = co2, CH4 = 0.7e-6 };
             var engine = new AtmosphereEngine(new EventBus(), new EventLog(), 1, gs);
             engine.Initialize(state, atmo);
             AtmosphereTickResult? last = null;
-            for (var k = 0; k < 200; k++) last = engine.Tick(-500 + k, 1);
+            for (var k = 0; k < 200; k++) last = engine.Tick(-199 + k, 1);
             Assert.All(state.TemperatureMap, t => Assert.InRange(t, -90f, 70f));
             return last!.Climate;
         }
@@ -416,19 +416,17 @@ public class SimulationCoreRegressionTests
     public void Oxygen_StaysLowEarly_ThenRises_AndStaysBounded()
     {
         const double cyano = 0.05, plankton = 0.05; // productive planet
-        double o2 = 0.21, co2 = 0.01, onset = 0;
+        double o2 = 0.21, onset = 0;
         for (var t = -4500.0; t <= 0; t += 5)
         {
-            o2 = BiomatterEngine.StepOxygen(o2, t, 5, cyano, plankton);
-            co2 = BiomatterEngine.StepCarbonDioxide(co2, t, 5, 13, plankton);
+            o2 = BiomatterEngine.StepOxygen(o2, t, 5, cyano, plankton, t > -400 ? 4 : 0);
             if (t is > -4300 and < -2800) Assert.True(o2 < 1e-3, $"O2 was {o2} at {t}");
-            if (onset == 0 && t > -4300 && o2 > 0.01) onset = t;
+            if (onset == 0 && t > -4300 && o2 > 1e-3) onset = t;
+            if (t is > -1800 and < -800) Assert.InRange(o2, 0.002, 0.05); // plants on land bring the rest
             Assert.InRange(o2, 0, BiomatterEngine.O2_MAX);
-            Assert.InRange(co2, BiomatterEngine.CO2_MIN, BiomatterEngine.CO2_MAX);
         }
         Assert.InRange(onset, -2700, -2200);
         Assert.InRange(o2, 0.15, 0.35);
-        Assert.InRange(co2, 2e-4, 1e-3);
     }
 
     // ── Accumulators and hidden state ─────────────────────────────────────────

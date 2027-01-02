@@ -71,14 +71,14 @@ describe('map fetching', () => {
 
   it('rejects a state bundle of the wrong size', async () => {
     mockFetch(() => new Response(new ArrayBuffer(12)));
-    await expect(getStateBundle(4)).rejects.toThrow(/expected 84/);
+    await expect(getStateBundle(4)).rejects.toThrow(/expected 112/);
   });
 
   it('decodes every part of a state bundle', async () => {
-    const buf = new ArrayBuffer(84);
+    const buf = new ArrayBuffer(112);
     new Float32Array(buf, 0, 12).set([1, 2, 3, 4, 10, 20, 30, 40, 100, 200, 300, 400]);
-    new Uint8Array(buf, 48, 32).set([...Array(32).keys()]);
-    new DataView(buf).setFloat32(80, 0.25, true);
+    new Uint8Array(buf, 48, 44).set([...Array(44).keys()]);
+    new Float32Array(buf, 92, 5).set([0.25, 0.5, 0.125, -2500, 42]);
     mockFetch(() => new Response(buf));
     const bundle = await getStateBundle(4);
     expect([...bundle.temperatureMap]).toEqual([10, 20, 30, 40]);
@@ -87,7 +87,9 @@ describe('map fetching', () => {
     expect([...bundle.cloudCover]).toEqual([16, 17, 18, 19]);
     expect([...bundle.riverFlow, ...bundle.riverDirection]).toEqual([20, 21, 22, 23, 24, 25, 26, 27]);
     expect([...bundle.lakeDepth]).toEqual([28, 29, 30, 31]);
-    expect(bundle.oxygen).toBe(0.25);
+    expect([...bundle.windU, ...bundle.windV]).toEqual([32, 33, 34, 35, 36, 37, 38, 39]);
+    expect([...bundle.cloudType]).toEqual([40, 41, 42, 43]);
+    expect(bundle).toMatchObject({ oxygen: 0.25, carbonDioxide: 0.5, methane: 0.125, timeMa: -2500, pattern: 42 });
   });
 });
 

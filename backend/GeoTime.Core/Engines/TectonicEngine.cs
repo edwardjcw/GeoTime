@@ -52,6 +52,8 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
 
     /// <summary>All the sea water, as the depth (m) it would have spread over the whole planet. Earth's is about 2600.</summary>
     internal const double WATER_LAYER_M = 2500;
+    /// <summary>The part of it that lies on land as ice (m).</summary>
+    public double IceLayerM { get; set; }
 
     /// <summary>Thermal age (Ma) of the sea floor of a planet whose plates do not move yet.</summary>
     private const double RESURFACING_AGE_MA = 40;
@@ -1294,7 +1296,7 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         double total = 0;
         foreach (var block in areas) foreach (var a in block) total += a;
         // Fill from the bottom: each step up floods everything that is already under water.
-        double level = Lowest, flooded = 0, left = WATER_LAYER_M * total;
+        double level = Lowest, flooded = 0, left = (WATER_LAYER_M - IceLayerM) * total;
         for (var bin = 0; bin < Bins; bin++)
         {
             foreach (var block in areas) flooded += block[bin];

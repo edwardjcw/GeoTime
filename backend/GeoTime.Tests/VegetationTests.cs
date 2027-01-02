@@ -44,7 +44,18 @@ public class VegetationTests
         engine.Tick(-3000, 1);
         Assert.All(state.BiomassMap, b => Assert.Equal(0f, b));
         air.O2 = 0.1;
-        engine.Tick(-1000, 1);
+        engine.Tick(-2000, 1000);
+        Assert.All(state.BiomassMap, b => Assert.Equal(0f, b)); // life has not left the water yet
+        var saved = engine.CaptureTickState();
+        engine = new VegetationEngine(new GeoTime.Core.Kernel.EventBus(), new GeoTime.Core.Kernel.EventLog(), 1, 8);
+        engine.Initialize(state, air);
+        engine.RestoreTickState(saved);
+        engine.Tick(-1000, 1000);
+        Assert.All(state.BiomassMap, b => Assert.True(b > 5));
+
+        engine.Initialize(state, air);
+        engine.RestoreTickState(saved[..^1]); // a save from before this was kept
+        engine.Tick(-100, 1);
         Assert.All(state.BiomassMap, b => Assert.True(b > 5));
     }
 

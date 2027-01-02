@@ -35,7 +35,8 @@ public sealed class PlanetGenerator(uint seed)
 
         var atmosphere = new AtmosphericComposition
         {
-            N2 = 0.78, O2 = BiomatterEngine.O2_TRACE, CO2 = 0.0004, H2O = 0.01
+            N2 = 0.78, O2 = BiomatterEngine.O2_TRACE, H2O = 0.01,
+            CO2 = CarbonCycle.Balanced(SimClock.INITIAL_TIME, LandFraction(state)),
         };
 
         return new PlanetGeneratorResult
@@ -45,6 +46,18 @@ public sealed class PlanetGenerator(uint seed)
             Atmosphere = atmosphere,
             Seed = seed,
         };
+    }
+
+    private static double LandFraction(SimulationState state)
+    {
+        double land = 0, all = 0;
+        for (var i = 0; i < state.CellCount; i++)
+        {
+            var w = GridGeometry.RowWeight(i / state.GridSize, state.GridSize);
+            all += w;
+            if (state.HeightMap[i] >= 0) land += w;
+        }
+        return land / all;
     }
 
     private static double RowToLat(int row, int gs) => Math.PI / 2 - (row + 0.5) / gs * Math.PI;

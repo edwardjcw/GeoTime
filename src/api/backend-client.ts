@@ -347,7 +347,7 @@ export interface StateBundle {
   biomass: Uint8Array;
   /** Ice on land; 255 is 50 m or more. */
   landIce: Uint8Array;
-  /** RockType of the surface. */
+  /** RockType that shows at the surface: the uppermost bed, or the basement. */
   rockType: Uint8Array;
   /** Soil depth; 255 is 2 m or more. */
   soil: Uint8Array;
@@ -359,12 +359,23 @@ export interface StateBundle {
   riverDirection: Uint8Array;
   /** Lake depth in metres, at most 255. */
   lakeDepth: Uint8Array;
-  /** Share of oxygen in the air (0-1). */
+  /** Wind (m/s) eastward and northward, in quarters, with calm at 128. */
+  windU: Uint8Array;
+  windV: Uint8Array;
+  /** CloudGenus: 0 for none, 1 cirrus to 10 cumulonimbus. */
+  cloudType: Uint8Array;
+  /** Gases in the air: shares of today's pressure. */
   oxygen: number;
+  carbonDioxide: number;
+  methane: number;
+  /** Time (Ma, negative before the present). */
+  timeMa: number;
+  /** A number drawn from the planet's seed, for patterns of its own. */
+  pattern: number;
 }
 
 /**
- * Fetch the state bundle. Layout: the three float32 maps, the eight byte maps, then oxygen as float32,
+ * Fetch the state bundle. Layout: the three float32 maps, the eleven byte maps, then five float32,
  * in the order of {@link StateBundle}.
  *
  * @param cellCount - Total number of grid cells (gridSize × gridSize).
@@ -372,12 +383,13 @@ export interface StateBundle {
 export async function getStateBundle(cellCount: number, signal?: AbortSignal): Promise<StateBundle> {
   const buf = await getBinary('/api/state/bundle/binary', signal);
   const floatBytes = cellCount * Float32Array.BYTES_PER_ELEMENT;
-  const expected = floatBytes * 3 + cellCount * 8 + 4;
+  const expected = floatBytes * 3 + cellCount * 11 + 20;
   if (buf.byteLength !== expected) {
     throw new Error(`State bundle is ${buf.byteLength} bytes, expected ${expected}`);
   }
   const floats = (index: number) => new Float32Array(buf, floatBytes * index, cellCount);
   const bytes = (index: number) => new Uint8Array(buf, floatBytes * 3 + cellCount * index, cellCount);
+  const tail = new DataView(buf, expected - 20);
   return {
     heightMap: floats(0),
     temperatureMap: floats(1),
@@ -390,7 +402,14 @@ export async function getStateBundle(cellCount: number, signal?: AbortSignal): P
     riverFlow: bytes(5),
     riverDirection: bytes(6),
     lakeDepth: bytes(7),
-    oxygen: new DataView(buf).getFloat32(expected - 4, true),
+    windU: bytes(8),
+    windV: bytes(9),
+    cloudType: bytes(10),
+    oxygen: tail.getFloat32(0, true),
+    carbonDioxide: tail.getFloat32(4, true),
+    methane: tail.getFloat32(8, true),
+    timeMa: tail.getFloat32(12, true),
+    pattern: tail.getFloat32(16, true),
   };
 }
 

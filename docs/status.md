@@ -1,5 +1,232 @@
 # GeoTime — docs/status.md
 
+## Short Ice Ages, Haze, and How Much Plants Matter (2027-01-02)
+
+Takes up the three points left open by "Warm Middle Ages" below.
+
+### Changed behaviour
+
+- **Short ice ages** (`OrbitalCycles`, `GlacialEngine.Update`): the orbit and the tilt of the axis wobble over 0.02 to 0.4 Ma, which makes summers cooler and warmer. Ice now follows the summer sunlight of the moment in each latitude. More ice cools the planet, by up to 8 °C, which makes more ice. Ice sheets are far quicker than a step, so a step shows one moment of the cycles, and steps shorter than 0.5 Ma show them come and go.
+- **Cycles long ago** were shorter, since the planet spun faster and the Moon was closer.
+- **The sea** falls and rises with the ice of the moment in the picture of the planet. The simulated height map, the climate and the plates keep the average of the last 10 Ma, as the ground itself takes that long to settle.
+- **Haze** (`ClimateEngine.HazeForcing`): where methane exceeds a tenth of the CO₂, sunlight turns it into haze that swallows light high up. Thick haze cools the ground by 20 °C and gets no thicker. The thermostat answers with more CO₂, which clears it. The picture already showed such haze.
+- `GLACIATION_ADVANCE` now reports only ice that lasts through an average point of the cycles.
+- Saves carry three more numbers; older saves still load.
+
+### Checked against measurements
+
+| What | Simulation | Measured |
+|---|---|---|
+| Swing of the tilt | 39 to 42 thousand years | 41 |
+| Closeness to the Sun in summer | 20 to 24 thousand years | 19 to 23 |
+| Summer sunlight at 65° N against average | strong 11,000 and 126,000 years ago, weak 115,000 years ago | the last two thaws, and the start of the last ice age |
+| Turning of the axis 1.4 Ga ago | 65 arcseconds a year | [86 ± 3](https://doi.org/10.1073/pnas.1717689115): the Moon's average retreat is too slow for that time, as with the length of the day |
+| Cooling by haze at a fifth as much methane as CO₂ | 10 °C | [11 °C in a published model](https://arxiv.org/abs/1610.04515) |
+
+The strength of the ice's own cooling comes from the last ice age: [6 W/m² less warmth](https://archive.ipcc.ch/publications_and_data/ar4/wg1/en/ch6s6-4-1-3.html) for 5% more of the planet under ice.
+
+### Result (512 grid, seeds 42 / 7 / 1234, steps of 50 Ma)
+
+The last column samples 100 moments over 0.7 Ma.
+
+| Ga ago | Mean °C | CO₂, ppm | Ice as water, m: least to most |
+|---|---|---|---|
+| 3.5 | 21.6 / 20.5 / 22.2 | 320,000 / 290,000 / 300,000 | 10 to 102 / 6 to 122 / 4 to 62 |
+| 2.5 | 14.5 / 16.1 / 17.8 | 58,000 / 63,000 / 68,000 | 47 to 97 / 65 to 108 / 36 to 98 |
+| 2.0 | 14.6 / 14.0 / 14.7 | 37,000 / 38,000 / 41,000 | 45 to 128 / 167 to 188 / 40 to 242 |
+| 1.5 | 15.0 / 16.4 / 15.1 | 17,000 / 21,000 / 21,000 | 58 to 82 / 42 to 164 / 99 to 155 |
+| 1.0 | 14.7 / 17.3 / 16.3 | 7,200 / 8,100 / 7,500 | 59 to 227 / 27 to 101 / 39 to 64 |
+| 0.5 | 19.4 / 21.2 / 19.0 | 3,400 / 4,200 / 3,000 | 29 to 34 / 10 to 17 / 28 to 38 |
+| 0.25 | 11.7 / 14.9 / 13.0 | 920 / 1,300 / 940 | 142 to 186 / 54 to 133 / 70 to 76 |
+| Today | 14.6 / 17.7 / 15.6 | 520 / 800 / 480 | 70 to 84 / 34 to 71 / 48 to 56 |
+
+- How strong ice ages are depends on where the land lies. Land that reaches into middle latitudes lets ice advance far; where the land near the poles is already full, little changes. The Earth's last ice age bound some 120 m.
+- At their coldest, ice ages take 4.4 °C off the planet's mean.
+- No planet became hazy: methane never exceeded 5% of the CO₂ in any of the five runs.
+
+### How much plants matter
+
+Bare rock weathers at 0.5 of the speed of forested ground here. [Field studies](https://iopscience.iop.org/article/10.3847/PSJ/ad7856) find that plants speed it up 2 to 10 times, which is 0.5 to 0.1. Seed 42 with other values:
+
+| Ga ago | Bare 0.2 | Bare 0.5 (used) | Bare 1 (plants do nothing) |
+|---|---|---|---|
+| 3.5 | 27.6 °C, 530,000 ppm | 21.6 °C, 320,000 ppm | 8.2 °C, 180,000 ppm |
+| 2.5 | 24.5 °C, 120,000 ppm | 14.5 °C, 58,000 ppm | 7.1 °C, 24,000 ppm |
+| 2.0 | 24.6 °C, 74,000 ppm | 14.6 °C, 37,000 ppm | 2.4 °C, 13,000 ppm |
+| 1.5 | 24.0 °C, 39,000 ppm | 15.0 °C, 17,000 ppm | 3.6 °C, 7,600 ppm |
+| 1.0 | 24.2 °C, 18,000 ppm | 14.7 °C, 7,200 ppm | 6.1 °C, 3,200 ppm |
+| 0.5 | 25.8 °C, 7,700 ppm | 19.4 °C, 3,400 ppm | 11.0 °C, 1,700 ppm |
+| 0.25 | 11.9 °C, 1,100 ppm | 11.7 °C, 920 ppm | 13.1 °C, 900 ppm |
+| Today | 14.4 °C, 590 ppm | 14.6 °C, 520 ppm | 18.4 °C, 540 ppm |
+
+- The value sets the climate **before** forests, not the cooling after them: with forests in place all three planets end alike, within the 2 to 4 °C that separate planets with different continents.
+- With 0.2 the planet loses its ice and stays near 24 °C; with 1 it freezes to 2 to 6 °C from 2 to 1 Ga ago. The step down when forests arrive is thus 14 °C with 0.2, 8 with 0.5 and none with 1.
+- The value stays at 0.5. Rocks 2 to 1 Ga old show little ice, which speaks against 1 but cannot choose between 0.2 and 0.5.
+
+### Proof
+
+- Backend: 652 of 652 tests, on the CPU and in automatic (GPU) mode. Five are new.
+- Frontend: 536 of 536 tests, type check and build. Browser: 116 of 116 tests.
+- Three histories and the two with other plant strengths ran without engine errors.
+- Step time: about 4% longer (314 against 303 ms, one run each on a busy computer).
+
+### Risks and open points
+
+- The exact timing of the cycles [cannot be known beyond some 50 Ma](https://doi.org/10.1073/pnas.1717689115). Their rhythm and size are typical, not dated. The size of each wave was written from memory; only periods and today's values were checked.
+- Ice follows summers at once. Real sheets lag by thousands of years, grow slowly and collapse fast, which gives the Earth's 100,000-year rhythm.
+- Ice starts from land only, so it does not cover shelves that the falling sea lays bare.
+- The ice's cooling is calibrated on the Earth's last ice age and includes the fall of CO₂ that came with it.
+- The thickness of haze at very low CO₂ is uncertain.
+
+### Unreal impact
+
+None on formats. The height map that Unreal reads keeps the average sea level.
+
+## Warm Middle Ages: The Cold Spell Explained and the Formulas Checked (2027-01-02)
+
+Planets used to spend 2 to 1 Ga ago at 4 to 7 °C under large ice sheets, while the rocks of the Earth [show a warm, mostly ice-free time](https://doi.org/10.1130/G39502.1). This finds out why, checks the formulas that had been written from memory, and adds the lengthening day, seasons and sinking bedrock. Image: today, 2 Ga and 0.5 Ga ago: [`images/warm-middle-ages.png`](images/warm-middle-ages.png).
+
+### Cause of the cold
+
+Oxygen rose too fast, and forests appeared as soon as roots could breathe, near 2 Ga. Forests speed up weathering, so they drew down the CO₂ a billion years too early. Tested one by one in a model of latitude bands, taking either the early forests or the fast oxygen away removed the cold at 2 Ga, and both together removed it up to the arrival of plants. Methane, sea-floor weathering and the temperature gap between equator and poles changed much less.
+
+### Changed behaviour
+
+- **Oxygen** (`BiomatterEngine.StepOxygen`): life at sea supplies half of the source, and [plants on land the other half](https://eprints.whiterose.ac.uk/id/eprint/102812/). Volcanic gases that eat oxygen now fade as slowly as outgassing. Oxygen stays at 1 to 4% of the air until plants arrive. `OXYGENATION_EVENT` now marks 0.2% O₂ instead of 2%.
+- **Plants on land** (`VegetationEngine.PlantEvolution`) need 1,900 Ma with oxygen in the air, and 80 more to become forests. That is the time it took [on the Earth](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC5877938/), the only known case. It counts from each planet's own oxygen, not from a date.
+- **Methane**: microbial mats on wet land add methane while oxygen is scarce, after [Zhao and others (2018)](https://doi.org/10.1130/G39502.1): some 40 ppm at 2 Ga, 9 at 1 Ga.
+- **Gap between equator and poles** (`ClimateEngine.PoleCooling`): no longer fixed at 50 °C. It shrinks in a warm world, whose damp air carries more heat, and grows with a brighter Sun and a faster spin.
+- **Day** (`ClimateEngine.DayHours`): 8 hours at the start, 18.5 at 2.5 Ga, 24 today, from the tides of a receding Moon. Belts of wind, rain and ocean gyres lie closer to the equator on a planet that spins fast.
+- **Seasons and ice** (`GlacialEngine.YearlyBalance`): ice starts where a year's snow outlasts the summer, not below a yearly mean of -5 °C. Summers are hot far inland and mild on coasts, so a cold interior like Siberia stays bare until ice reaches it from cooler ground.
+- **Bedrock** sinks under ice by 28% of its thickness. The state bundle now carries the height and temperature of the top of the ice, so ice sheets stand as domes up to 3 km high. The simulated height map stays the height of the ground without ice. Ice also buries nearly all hills now (`landforms.ts`).
+
+### Formulas against the papers
+
+| Formula | Result |
+|---|---|
+| Methane greenhouse | **Corrected.** Gave up to 13 W/m² at 1,000 ppm; [the paper](https://doi.org/10.5194/cp-10-1779-2014) has a peak of 9, since methane also catches sunlight |
+| Sea-floor weathering | **Corrected.** Share of the sink 20% → 7%, no direct effect of CO₂, stronger effect of warmth ([2018 model](https://doi.org/10.1073/pnas.1721296115)) |
+| Weathering without plants | **Corrected.** 0.3 → 0.5 of today's speed; the same model tests 0.1 to 1 |
+| CO₂ greenhouse | Agrees: 24 against 26 W/m² at 1%, 52 against about 50 at 20% |
+| Land weathering, outgassing, Sun | Within the ranges of the 2018 model |
+| Impact rate | Agrees with the [chronology of the Moon](https://arxiv.org/pdf/2303.17736) and a [published rate](https://dx.doi.org/10.1007/bf00117541) of 5.5 ± 2.7 × 10⁻¹⁵ per km² a year |
+| Crater depth 0.15·D^0.43 | Agrees with the relation for hard rock [quoted in a 2021 review](https://onlinelibrary.wiley.com/doi/10.1111/maps.13657) |
+| Ejecta thickness | Agrees with [McGetchin and others (1973)](https://ui.adsabs.harvard.edu/abs/1973E&PSL..20..226M/abstract); a [later measurement](https://dspace.mit.edu/bitstream/handle/1721.1/85848/Zuber_Thickness%20of.pdf?sequence=1&isAllowed=y) finds a slightly flatter fall, 2.8 instead of 3 |
+| Melt | 6 mm a day per °C lies between the [usual 3 for snow and 8 for ice](https://www.cambridge.org/core/journals/journal-of-glaciology/article/positive-degreeday-factors-for-ablation-on-the-greenland-ice-sheet-studied-by-energybalance-modelling/8FEDC33E3122F7B54855C2E00665FCA7) |
+
+### Result (512 grid, seeds 42 / 7 / 1234, steps of 50 Ma)
+
+| Ga ago | Mean °C | CO₂, ppm | Methane, ppm | O₂, % | Land, % | Under ice, % | Forest, % |
+|---|---|---|---|---|---|---|---|
+| 3.5 | 21.6 / 20.8 / 22.6 | 310,000 / 280,000 / 320,000 | 881 / 876 / 883 | 0.0 / 0.0 / 0.0 | 38 / 34 / 36 | 1.1 / 2.7 / 1.4 | 0 / 0 / 0 |
+| 2.5 | 14.5 / 15.4 / 16.6 | 57,000 / 60,000 / 66,000 | 877 / 872 / 878 | 0.0 / 0.0 / 0.0 | 44 / 34 / 42 | 4.7 / 4.2 / 6.0 | 0 / 0 / 0 |
+| 2.0 | 14.3 / 17.8 / 15.8 | 47,000 / 40,000 / 45,000 | 45 / 39 / 42 | 0.7 / 1.0 / 1.0 | 46 / 36 / 42 | 5.5 / 6.7 / 4.0 | 0 / 0 / 0 |
+| 1.5 | 15.4 / 15.7 / 14.7 | 20,000 / 20,000 / 23,000 | 19 / 17 / 16 | 2.3 / 2.3 / 2.3 | 43 / 35 / 43 | 6.0 / 6.5 / 5.3 | 0 / 0 / 0 |
+| 1.0 | 18.9 / 16.6 / 16.1 | 9,400 / 7,900 / 9,400 | 9 / 9 / 9 | 3.6 / 3.6 / 3.6 | 37 / 36 / 42 | 2.0 / 4.0 / 4.5 | 0 / 0 / 0 |
+| 0.5 | 20.3 / 21.1 / 20.1 | 3,600 / 3,800 / 4,100 | 6 / 6 / 6 | 4.7 / 4.7 / 4.7 | 38 / 35 / 38 | 2.6 / 2.3 / 2.5 | 0 / 0 / 0 |
+| 0.25 | 14.9 / 10.5 / 14.0 | 1,000 / 1,100 / 1,400 | 1.1 / 1.1 / 1.1 | 17.3 / 17.2 / 17.8 | 33 / 36 / 43 | 5.2 / 6.5 / 7.7 | 19 / 19 / 22 |
+| Today | 16.1 / 14.9 / 15.8 | 530 / 590 / 700 | 0.9 / 0.9 / 0.9 | 21.9 / 22.1 / 21.9 | 37 / 37 / 42 | 4.5 / 3.3 / 4.9 | 21 / 24 / 23 |
+
+- The mean from 2 to 1 Ga ago is now 14 to 19 °C instead of 4 to 7.
+- Plants reach the land near 0.5 Ga. Within 250 Ma oxygen nearly quadruples and CO₂ falls to a third, so the planets cool by 5 to 11 °C and ice spreads. On the Earth the long Carboniferous ice age followed the forests in the same way.
+- At their largest, the ice sheets lowered the sea by about 150 m, half as much as before.
+
+### Proof
+
+- Backend: 647 of 647 tests, both on the CPU and in automatic (GPU) mode. Nine are new.
+- Frontend: 536 of 536 tests, type check and build.
+- Browser: 116 of 116 tests. A later change made the distance map of the ice sheets faster without changing its result; the browser tests were not repeated after it.
+- The three histories ran without engine errors.
+- Step time: 13% longer (259 against 230 ms a step, 20 to 80 Ma after the start), mostly because the young planet now has ice, which erodes the ground.
+
+### Risks and open points
+
+- How long life needs to reach the land rests on one planet. Another could take half or twice as long.
+- How much plants speed up weathering is known only within a factor of ten, and it sets how warm the planet is before they arrive (tested above).
+- The day follows an average strength of the tides. [Dated rocks](https://arxiv.org/abs/2207.00438) give days up to 2.4 hours shorter between 1.5 and 0.5 Ga.
+- CO₂ of 8,000 to 9,400 ppm at 1 Ga lies above what [some ancient soils and microbes suggest](https://doi.org/10.1130/G39502.1), less than ten times the level before industry.
+- The effect of spin on heat transport is a middle course: simple models use its square, which is thought too strong.
+- The season formula (Conrad, 1946) and the share of heat carried by vapour were not checked against their papers.
+
+### Unreal impact
+
+The height map that Unreal reads is unchanged, so its ice sheets have no domes.
+
+## Deep Time: An Ageing Sun, Living Air, Ice, Impacts, and Terrain That Follows the Rock (2027-01-02)
+
+Takes up the three main limits left after R7 and the geological and atmospheric processes that an audit found missing. Images: [`images/deep-time.png`](images/deep-time.png).
+
+### What was missing
+
+- The Sun never changed. It was [about 30% fainter 4 Ga ago](https://pmc.ncbi.nlm.nih.gov/articles/PMC5910859).
+- CO₂ followed a fixed budget instead of the balance between volcanoes and dissolving rock, and methane did not warm anything.
+- A sine wave of 100 Ma stood in for Milankovitch cycles. Real ones last up to 0.4 Ma, far less than a step, so it is gone.
+- Impact events had layers, labels and an overlay, but nothing ever caused one.
+- Ice grew so slowly that no sheet formed, and it took no water from the sea.
+- Rivers cut granite and loose dust at the same speed.
+- Oceans carried no heat.
+
+### Changed behaviour
+
+**Climate and air**
+
+- **Sun** (`ClimateEngine.SunBrightness`): from 72% of today's brightness to 100%.
+- **Greenhouse**: CO₂ after [Byrne and Goldblatt (2014)](https://dspace.library.uvic.ca/items/43f3473d-4cfa-478f-9210-49ec85892c4f), which gives their 38 W/m² at 50,000 ppm, and methane.
+- **Carbon cycle** (`CarbonCycle`): outgassing against rock that dissolves faster where it is warm, wet and overgrown. Half of the outgassing follows the eruptions of the simulation, averaged over 10 Ma. New planets start in balance, with about 0.8 bar of CO₂.
+- **Methane** follows life in the sea, and falls about a thousandfold when oxygen rises.
+- **Ocean gyres** warm the west of subtropical seas and the east of subpolar ones by up to 6 °C. Wind carries that ashore.
+
+**Ground**
+
+- **Ice sheets** (`GlacialEngine`) take the [profile of Nye (1957)](https://data.cresis.ku.edu/education/courses/glacier_dynamics/Nye1957.pdf) on land that stays frozen. The sea falls by the water they hold.
+- **Impacts** (`ImpactEngine`): numbers follow the [dated surface of the Moon](https://arxiv.org/pdf/2303.17736), so most fall before 3.8 Ga. Only craters wider than 100 km are simulated. A crater's rock lands around it. The log names only those so large that they come less than once per Ma, and labels those of the last 10 Ma.
+- **Rock hardness** (`RockStrength`): rivers cut each cell at the speed of the rock that crops out there, after [Moosdorf and others (2018)](https://data.mendeley.com/datasets/y8g64m2v52). Colours also use that rock now, not the basement.
+
+**Picture**
+
+- **Fine terrain** (`landforms.ts`) is tall on hard rock, low on shale, rounded under soil, smooth under ice, and has dunes where it is dry, sandy and bare, tallest where it is windy. Each planet has its own pattern.
+- **Valleys**: rivers cut into the fine terrain, in the mesh, in the shading and under the viewer's feet. Lakes are level.
+- **Clouds** drift with the simulated wind, about 350 km a minute from orbit and slowly seen from the ground. Heaps, sheets, and thin or dense cloud follow the simulated cloud type. Lows stand where warm air meets cold, and cyclones over sea warmer than 26.5 °C.
+- **Air** (`weather.ts`): the sky follows pressure, CO₂, ozone and the Sun. Orange [haze forms where methane exceeds a tenth of CO₂](https://arxiv.org/pdf/2310.06818). The sea is [greenish from iron rust](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC11976284/) until oxygen rises.
+- **State bundle**: three more byte maps (wind east, wind north, cloud type) and five numbers (oxygen, CO₂, methane, time, pattern) in place of one; now 5.8 MB.
+- Software renderers, and people who ask for reduced motion, get clouds that stand still.
+
+### Result (512 grid, seeds 42 / 7 / 1234, steps of 50 Ma)
+
+| Ga ago | Mean °C | CO₂, ppm | Methane, ppm | O₂, share | Land, % | Under ice, % |
+|---|---|---|---|---|---|---|
+| 4.5 (start) | 7.6 / 7.6 / 7.9 | 830,000 / 840,000 / 860,000 | 0 | 0 | 28 / 28 / 27 | 0 |
+| 3.5 | 21.9 / 22.3 / 22.7 | 253,000 / 252,000 / 242,000 | 840 | 0 | 37 / 34 / 36 | 0 |
+| 2.5 | 17.2 / 16.7 / 17.3 | 51,000 / 56,000 / 49,000 | 840 | 0 | 40 / 35 / 41 | 1.4 / 2.2 / 0.4 |
+| 2.0 | 13.4 / 6.7 / 6.9 | 56,000 / 49,000 / 47,000 | 3-4 | 0.03-0.04 | 45 / 37 / 44 | 12 / 9 / 10 |
+| 1.5 | 4.1 / 4.3 / 5.4 | 9,800 / 9,500 / 12,300 | 2 | 0.06-0.08 | 45 / 38 / 42 | 13 / 10 / 8 |
+| 0.5 | 9.4 / 10.6 / 10.3 | 1,600 / 1,800 / 1,800 | 0.8 | 0.24 | 38 / 39 / 35 | 6 / 4 / 2 |
+| Today | 15.8 / 16.7 / 15.9 | 550 / 750 / 550 | 0.8 | 0.28 | 35 / 35 / 34 | 1 / 2 / 1 |
+
+- The cold begins when oxygen rises near 2.3 Ga and destroys the methane. The planets recover at their own pace: at 2.25 Ga they stood at 17, 24 and 11 °C.
+- At their largest, the ice sheets lowered the sea by 300, 260 and 200 m.
+- Impacts numbered some 500 by 4 Ga and then faded.
+
+### Proof
+
+- Backend: 638 of 638 tests on the CPU. In automatic (GPU) mode 637 passed in the full run; `ProcessRunner_LargeOutputOnBothPipes_DoesNotDeadlock`, which starts a command window and has nothing to do with this change, ran out of its 60 seconds while the machine was fully loaded, and passed when run again later.
+- Frontend: 536 of 536 tests, type check and build.
+- Browser: 116 of 116 tests. The one that zooms to the ground (60 seconds allowed) took 58 seconds with three groups running at once on a loaded machine, and about 15 when run alone. Before this change it had already run out of time once on CI.
+- Step time: no slower than before the change, measured side by side on a loaded machine (780 against 790 ms a step, 20 to 80 Ma after the start, when impacts are most frequent).
+- Drawing: 60 frames a second on an RTX 2070 in every view tried. Without a graphics card, frames take about 0.6 times as long as before the change, because that setting now uses a coarser mesh and 0.4 of the screen's resolution instead of 0.5.
+
+### Risks and open points
+
+- Fixed since, see above: the lengthening day, seasons, bedrock sinking under ice, early land plants, and the cold from 2 to 1 Ga ago.
+- Ice ages shorter than a step are still missing.
+- The pattern of hills, dunes and clouds is still invented between grid cells; only its character comes from the simulation.
+- Haze only colours the sky. On the early Earth it may also have cooled the ground.
+- In steps of 50 to 100 Ma the first two or three steps of a new planet swing between about 9 and 30 °C before the climate settles. Steps of 10 Ma or less do not do this.
+
+### Unreal impact
+
+None needed: Unreal does not read the state bundle. It shows the changed heights, but none of the new air, clouds, valleys or landforms. `GeoLogEntry` has a new optional `sizeKm`.
+
 ## Visual Realism R6 and R7: Detail Close Up, Rivers and Lakes (2027-01-02)
 
 Zooming runs smoothly from orbit to eye height, and large rivers and lakes show. Images: [`images/r6-sky-and-detail.png`](images/r6-sky-and-detail.png).

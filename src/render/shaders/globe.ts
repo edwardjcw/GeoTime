@@ -14,12 +14,12 @@ void main() {
 
 export const globeFragmentShader = /* glsl */ `
 ${terrainGlsl}
-uniform sampler2D uWater; // river flow, its direction, and lake depth
 uniform sampler2D uGround; // colour, with the share of snow or ice in alpha
 uniform float uReliefStrength;
 uniform float uPixelAngle; // angle between neighbouring pixels
 uniform float uEyeRadius;
 uniform float uFinest;
+uniform float uSeaIron; // 1 while the sea is full of rust
 ${atmosphereGlsl}
 ${cloudLookupGlsl}
 
@@ -43,10 +43,13 @@ vec3 reliefNormal(vec3 p, vec3 slope) {
  * hundred, so shallow banks shine turquoise and the open ocean is dark blue.
  */
 vec3 seaColor(float h) {
-  const vec3 OPEN_SEA = vec3(0.008, 0.028, 0.075), COASTAL = vec3(0.016, 0.058, 0.085), SAND = vec3(0.34, 0.33, 0.27);
+  const vec3 SAND = vec3(0.34, 0.33, 0.27);
+  // Until oxygen rose, iron rust drifted in the sea. It swallows blue light, which leaves green.
+  vec3 OPEN_SEA = mix(vec3(0.008, 0.028, 0.075), vec3(0.008, 0.050, 0.046), uSeaIron);
+  vec3 COASTAL = mix(vec3(0.016, 0.058, 0.085), vec3(0.022, 0.085, 0.060), uSeaIron);
   float depth = max(-h, 0.0);
   vec3 water = mix(COASTAL, OPEN_SEA, smoothstep(50.0, 2500.0, depth)); // rivers feed plankton near land
-  vec3 clarity = exp(-2.0 * vec3(0.35, 0.055, 0.035) * (depth + 4.0)); // down to the bottom and back
+  vec3 clarity = exp(-2.0 * (vec3(0.35, 0.055, 0.035) + uSeaIron * vec3(0.0, 0.01, 0.10)) * (depth + 4.0)); // down to the bottom and back
   return mix(water, SAND, clarity);
 }
 
@@ -91,71 +94,12 @@ vec4 groundAt(Terrain t) {
        + far.y * (near.x * texture2D(uGround, vec2(a.x, b.y)) + far.x * texture2D(uGround, vec2(b.x, b.y)));
 }
 
-ivec3 waterAt(ivec2 cell, int size) {
-  if (cell.y < 0 || cell.y >= size) return ivec3(0, 255, 0);
-  return ivec3(texelFetch(uWater, ivec2((cell.x % size + size) % size, cell.y), 0).rgb * 255.0 + 0.5);
-}
-
-/** Step to the neighbour that a river flows to, with rows counted from the south. */
-ivec2 riverStep(int direction) {
-  return direction > 8 ? ivec2(0) : ivec2(direction % 3 - 1, 1 - direction / 3);
-}
-
-float distanceToLine(vec2 p, vec2 a, vec2 b) {
-  vec2 along = b - a;
-  return length(p - a - along * clamp(dot(p - a, along) / max(dot(along, along), 1e-12), 0.0, 1.0));
-}
-
-/**
- * Share of this pixel under a river. Within a cell, rivers run from the edges where others enter,
- * past the centre, to the edge where the water leaves. They bend with the terrain's own shift.
- */
-float riverShare(Terrain t, float cosLat, float pixel) {
-  int size = textureSize(uWater, 0).x;
-  ivec2 cell = t.cell + ivec2(floor(t.part + 0.5));
-  vec2 km = vec2(2.0 * max(cosLat, 0.02), 1.0) * PI * PLANET_RADIUS_M / float(size);
-  vec2 p = (t.part - floor(t.part + 0.5)) * km;
-  ivec3 here = waterAt(cell, size);
-  vec2 mouth = 0.5 * vec2(riverStep(here.y)) * km;
-  float share = 0.0, pixelM = pixel * PLANET_RADIUS_M;
-  for (int k = 0; k < 9; k++) {
-    // k = 4 is the spring in this cell; it matters only where nothing else flows in.
-    ivec2 from = ivec2(k % 3 - 1, k / 3 - 1);
-    ivec3 there = k == 4 ? here : waterAt(cell + from, size);
-    if (k != 4 && (there.y > 8 || riverStep(there.y) != -from)) continue;
-    // Width from discharge (Leopold and Maddock, 1953), drawn a little wider than it is.
-    float width = 15.0 * pow(10.0, float(there.x) / 80.0);
-    if (width < 0.04 * pixelM) continue;
-    vec2 a = 0.5 * vec2(from) * km, before = a;
-    float nearest = 1e9;
-    for (int i = 1; i <= 5; i++) {
-      float s = float(i) / 5.0;
-      vec2 point = (1.0 - s) * (1.0 - s) * a + s * s * mouth; // a curve that bends at the centre
-      nearest = min(nearest, distanceToLine(p, before, point));
-      before = point;
-    }
-    float shown = max(width, pixelM);
-    share = max(share, (1.0 - smoothstep(0.35, 0.65, nearest / shown)) * min(1.0, width / shown));
-  }
-  return share;
-}
-
-/** Depth (m) of the lake here, or 0. */
-float lakeDepth(Terrain t) {
-  int size = textureSize(uWater, 0).x;
-  vec4 deep = vec4(waterAt(t.cell, size).z, waterAt(t.cell + ivec2(1, 0), size).z,
-                   waterAt(t.cell + ivec2(0, 1), size).z, waterAt(t.cell + ivec2(1, 1), size).z);
-  vec4 near = vec4((1.0 - t.part.x) * (1.0 - t.part.y), t.part.x * (1.0 - t.part.y),
-                   (1.0 - t.part.x) * t.part.y, t.part.x * t.part.y);
-  return dot(vec4(greaterThan(deep, vec4(0.0))), near) < 0.5 ? 0.0 : dot(deep, near);
-}
-
 void main() {
   vec3 p = normalize(uNadir + vOffset);
   float distanceAway = length(vAway);
   vec3 toCamera = -vAway / distanceAway;
   float pixel = distanceAway * uPixelAngle / max(dot(toCamera, p), 0.25); // on the ground, globe radii
-  Terrain t = terrainAt(vOffset, max(pixel, uFinest));
+  Terrain t = terrainAt(vOffset, max(pixel, uFinest), pixel);
   float h = t.height;
 
   // Anti-aliased coastline.
@@ -178,10 +122,9 @@ void main() {
   vec3 landAlbedo = mix(toLinear(ground.rgb), ROCK, 0.7 * steep) * exp(0.22 * t.mottle);
   landAlbedo = mix(landAlbedo, SNOW, ground.a * (1.0 - 0.6 * steep));
   vec3 landLit = landAlbedo * (sun * max(dot(reliefNormal(p, t.slope), uSunDirection), 0.0) + sky);
-  float lake = lakeDepth(t);
-  float water = max(lake > 0.0 ? 1.0 : 0.0, riverShare(t, length(p.xz), pixel)) * (1.0 - ground.a) * (1.0 - steep);
+  float water = max(t.lake > 0.0 ? 1.0 : 0.0, t.river) * (1.0 - ground.a) * (1.0 - steep);
   if (water > 0.0)
-    landLit = mix(landLit, litSea(-max(lake, 15.0), p, toCamera, pixel, sun, sky), water);
+    landLit = mix(landLit, litSea(-max(t.lake, 15.0), p, toCamera, pixel, sun, sky), water);
   vec3 iceLit = SEA_ICE * (sun * max(sunHeight, 0.0) + sky);
   vec3 seaLit = mix(litSea(h, p, toCamera, pixel, sun, sky), iceLit, ground.a);
 

@@ -156,7 +156,7 @@ public sealed class SimulationOrchestrator : IDisposable
         _tectonic.PlateMobilityRampEndMa = PlanetConfig.PlateMobilityRampEndMa;
         _tectonic.Initialize(result.Plates, result.Hotspots, result.Atmosphere, State);
 
-        _surface = new SurfaceEngine(Bus, EventLog, seed, _gridSize, 0.5, EngineGpu);
+        _surface = new SurfaceEngine(Bus, EventLog, seed, _gridSize, 0.5);
         _surface.Initialize(State, _tectonic.Stratigraphy);
 
         _atmosphere = new AtmosphereEngine(Bus, EventLog, seed, _gridSize, 1.0, EngineGpu);
@@ -271,8 +271,11 @@ public sealed class SimulationOrchestrator : IDisposable
         // BF-2: when time first crosses PlateTectonicsOnsetMa, TectonicEngine applies a
         // one-time plate-coupled crust transition before advection.
         onProgress?.Invoke("tectonic");
+        // Craters first: the step's own isostasy then lets their floors spring back.
+        RunEngine("impacts", stats, () => ImpactEngine.Tick(Clock.T, deltaMa, _currentSeed, TickCount, State, EventLog));
         sw.Restart();
-        _tectonic!.Tick(Clock.T, deltaMa, onProgress);
+        _tectonic!.IceLayerM = _surface!.GetGlacialEngine().SettledLayerM;
+        _tectonic.Tick(Clock.T, deltaMa, onProgress);
         stats.TectonicMs = stats.TectonicTotalMs = sw.ElapsedMilliseconds;
         var phases = _tectonic.LastPhaseTimings;
         stats.TectonicAdvectionMs = (long)phases.AdvectionMs;
@@ -469,6 +472,9 @@ public sealed class SimulationOrchestrator : IDisposable
     /// <summary>Thickness (m) of the ice on land, or null before a planet exists.</summary>
     public float[]? GetIceThickness() => _surface?.GetGlacialEngine().IceThickness;
 
+    /// <summary>Where the ice age of the moment stands, or null before a planet exists.</summary>
+    public GlacialEngine? GetIce() => _surface?.GetGlacialEngine();
+
     private readonly Lock _waterLock = new();
     private ErosionEngine? _water;
 
@@ -477,6 +483,15 @@ public sealed class SimulationOrchestrator : IDisposable
     {
         // The engine keeps its working arrays between calls, and several requests may come at once.
         lock (_waterLock) return (_water ??= new ErosionEngine(_gridSize)).FindWater(State);
+    }
+
+    /// <summary>The rock that shows at each cell: the uppermost real bed, or the basement.</summary>
+    public byte[] GetOutcrops()
+    {
+        var rocks = (byte[])State.RockTypeMap.Clone();
+        if (_tectonic is { Stratigraphy: var strat })
+            Parallel.For(0, rocks.Length, i => rocks[i] = (byte)RockStrength.Outcrop(strat, i, (RockType)rocks[i]));
+        return rocks;
     }
 
     /// <summary>Get the current feature registry.</summary>

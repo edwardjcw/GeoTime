@@ -160,7 +160,7 @@ public class StratigraphyTests
         {
             TimeMa = -4000,
             Type = "IMPACT",
-            Location = new LatLon(89.0, 0.0), // near north pole cell 0
+            SizeKm = 800, Location = new LatLon(89.0, 0.0), // near north pole cell 0
         };
 
         engine.Deposit(state, stack, [impactEvent], -4000);
@@ -194,6 +194,20 @@ public class StratigraphyTests
         }
     }
 
+    [Theory]
+    [InlineData(150, false)]
+    [InlineData(1900, true)]
+    public void EventDepositionEngine_OnlyTheGreatestImpacts_LeaveDustEverywhere(double widthKm, bool everywhere)
+    {
+        const int gs = 16;
+        var stack = new StratigraphyStack();
+        new EventDepositionEngine().Deposit(new SimulationState(gs), stack,
+            [new GeoLogEntry { TimeMa = -4000, Type = "IMPACT", SizeKm = widthKm, Location = new LatLon(80, 0) }], -4000);
+        var far = stack.GetLayers((gs - 1) * gs).Where(l => l.EventType == LayerEventType.ImpactEjecta).ToList();
+        Assert.Equal(everywhere, far.Count > 0);
+        Assert.All(far, l => Assert.InRange(l.Thickness, 0.001, 20));
+    }
+
     [Fact]
     public void EventDepositionEngine_ImpactEjecta_ThicknessFalloff()
     {
@@ -207,7 +221,7 @@ public class StratigraphyTests
         {
             TimeMa = -4000,
             Type = "IMPACT",
-            Location = new LatLon(89.0, 0.0), // near north pole → cell ≈ 0
+            SizeKm = 800, Location = new LatLon(89.0, 0.0), // near north pole → cell ≈ 0
         };
 
         engine.Deposit(state, stack, [impactEvent], -4000);
