@@ -57,7 +57,7 @@ public sealed class WeatherEngine(int gridSize)
     private static double TemperatureFactor(double tempC)
         => Math.Clamp(0.25 + 0.75 * (tempC + 20) / 40, 0.15, 1.3);
 
-    public WeatherResult Tick(double _timeMa, double deltaMa, SimulationState state, Xoshiro256ss rng)
+    public WeatherResult Tick(double timeMa, double deltaMa, SimulationState state, Xoshiro256ss rng)
     {
         // Pre-generate random rolls sequentially to maintain determinism across
         // parallel execution.  Each cell gets 3 rolls (variability, extratropical, tropical).
@@ -80,10 +80,11 @@ public sealed class WeatherEngine(int gridSize)
             (row, _, local) =>
             {
                 var latDeg = GridGeometry.RowLatDeg(row, gridSize);
-                var absLat = Math.Abs(latDeg);
-                var zonal = ZonalPrecipitation(latDeg);
+                var belt = ClimateEngine.BeltLatitude(latDeg, timeMa);
+                var absLat = Math.Abs(belt);
+                var zonal = ZonalPrecipitation(belt);
                 var isFrontal = absLat is < 10 or (> 40 and < 60);
-                TraceMoisture(state, row, local.air, local.relief);
+                TraceMoisture(state, row, absLat, local.air, local.relief);
 
                 for (var col = 0; col < gridSize; col++)
                 {
@@ -142,7 +143,7 @@ public sealed class WeatherEngine(int gridSize)
     /// Follows air along one latitude circle in the wind direction. It picks up moisture over sea,
     /// dries over land, and rains out when it climbs, which leaves a rain shadow behind mountains.
     /// </summary>
-    private void TraceMoisture(SimulationState state, int row, double[] air, double[] relief)
+    private void TraceMoisture(SimulationState state, int row, double absLat, double[] air, double[] relief)
     {
         double windSum = 0;
         for (var col = 0; col < gridSize; col++) windSum += state.WindUMap[row * gridSize + col];
@@ -150,7 +151,6 @@ public sealed class WeatherEngine(int gridSize)
 
         var cellKm = 2 * Math.PI * GridGeometry.EarthRadiusKm * GridGeometry.RowWeight(row, gridSize) / gridSize;
         var recharge = 1 - Math.Exp(-cellKm / OCEAN_RECHARGE_KM);
-        var absLat = Math.Abs(GridGeometry.RowLatDeg(row, gridSize));
         var subtropical = Math.Exp(-Math.Pow((absLat - 24) / 8, 2));
         var keep = Math.Exp(-cellKm * ((1 - subtropical) / LAND_DRYING_KM + subtropical / DESERT_DRYING_KM));
 

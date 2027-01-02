@@ -1,5 +1,76 @@
 # GeoTime — docs/status.md
 
+## Warm Middle Ages: The Cold Spell Explained and the Formulas Checked (2027-01-02)
+
+Planets used to spend 2 to 1 Ga ago at 4 to 7 °C under large ice sheets, while the rocks of the Earth [show a warm, mostly ice-free time](https://doi.org/10.1130/G39502.1). This finds out why, checks the formulas that had been written from memory, and adds the lengthening day, seasons and sinking bedrock. Image: today, 2 Ga and 0.5 Ga ago: [`images/warm-middle-ages.png`](images/warm-middle-ages.png).
+
+### Cause of the cold
+
+Oxygen rose too fast, and forests appeared as soon as roots could breathe, near 2 Ga. Forests speed up weathering, so they drew down the CO₂ a billion years too early. Tested one by one in a model of latitude bands, taking either the early forests or the fast oxygen away removed the cold at 2 Ga, and both together removed it up to the arrival of plants. Methane, sea-floor weathering and the temperature gap between equator and poles changed much less.
+
+### Changed behaviour
+
+- **Oxygen** (`BiomatterEngine.StepOxygen`): life at sea supplies half of the source, and [plants on land the other half](https://eprints.whiterose.ac.uk/id/eprint/102812/). Volcanic gases that eat oxygen now fade as slowly as outgassing. Oxygen stays at 1 to 4% of the air until plants arrive. `OXYGENATION_EVENT` now marks 0.2% O₂ instead of 2%.
+- **Plants on land** (`VegetationEngine.PlantEvolution`) need 1,900 Ma with oxygen in the air, and 80 more to become forests. That is the time it took [on the Earth](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC5877938/), the only known case. It counts from each planet's own oxygen, not from a date.
+- **Methane**: microbial mats on wet land add methane while oxygen is scarce, after [Zhao and others (2018)](https://doi.org/10.1130/G39502.1): some 40 ppm at 2 Ga, 9 at 1 Ga.
+- **Gap between equator and poles** (`ClimateEngine.PoleCooling`): no longer fixed at 50 °C. It shrinks in a warm world, whose damp air carries more heat, and grows with a brighter Sun and a faster spin.
+- **Day** (`ClimateEngine.DayHours`): 8 hours at the start, 18.5 at 2.5 Ga, 24 today, from the tides of a receding Moon. Belts of wind, rain and ocean gyres lie closer to the equator on a planet that spins fast.
+- **Seasons and ice** (`GlacialEngine.YearlyBalance`): ice starts where a year's snow outlasts the summer, not below a yearly mean of -5 °C. Summers are hot far inland and mild on coasts, so a cold interior like Siberia stays bare until ice reaches it from cooler ground.
+- **Bedrock** sinks under ice by 28% of its thickness. The state bundle now carries the height and temperature of the top of the ice, so ice sheets stand as domes up to 3 km high. The simulated height map stays the height of the ground without ice. Ice also buries nearly all hills now (`landforms.ts`).
+
+### Formulas against the papers
+
+| Formula | Result |
+|---|---|
+| Methane greenhouse | **Corrected.** Gave up to 13 W/m² at 1,000 ppm; [the paper](https://doi.org/10.5194/cp-10-1779-2014) has a peak of 9, since methane also catches sunlight |
+| Sea-floor weathering | **Corrected.** Share of the sink 20% → 7%, no direct effect of CO₂, stronger effect of warmth ([2018 model](https://doi.org/10.1073/pnas.1721296115)) |
+| Weathering without plants | **Corrected.** 0.3 → 0.5 of today's speed; the same model tests 0.1 to 1 |
+| CO₂ greenhouse | Agrees: 24 against 26 W/m² at 1%, 52 against about 50 at 20% |
+| Land weathering, outgassing, Sun | Within the ranges of the 2018 model |
+| Impact rate | Agrees with the [chronology of the Moon](https://arxiv.org/pdf/2303.17736) and a [published rate](https://dx.doi.org/10.1007/bf00117541) of 5.5 ± 2.7 × 10⁻¹⁵ per km² a year |
+| Crater depth 0.15·D^0.43 | Agrees with the relation for hard rock [quoted in a 2021 review](https://onlinelibrary.wiley.com/doi/10.1111/maps.13657) |
+| Ejecta thickness | Agrees with [McGetchin and others (1973)](https://ui.adsabs.harvard.edu/abs/1973E&PSL..20..226M/abstract); a [later measurement](https://dspace.mit.edu/bitstream/handle/1721.1/85848/Zuber_Thickness%20of.pdf?sequence=1&isAllowed=y) finds a slightly flatter fall, 2.8 instead of 3 |
+| Melt | 6 mm a day per °C lies between the [usual 3 for snow and 8 for ice](https://www.cambridge.org/core/journals/journal-of-glaciology/article/positive-degreeday-factors-for-ablation-on-the-greenland-ice-sheet-studied-by-energybalance-modelling/8FEDC33E3122F7B54855C2E00665FCA7) |
+
+### Result (512 grid, seeds 42 / 7 / 1234, steps of 50 Ma)
+
+| Ga ago | Mean °C | CO₂, ppm | Methane, ppm | O₂, % | Land, % | Under ice, % | Forest, % |
+|---|---|---|---|---|---|---|---|
+| 3.5 | 21.6 / 20.8 / 22.6 | 310,000 / 280,000 / 320,000 | 881 / 876 / 883 | 0.0 / 0.0 / 0.0 | 38 / 34 / 36 | 1.1 / 2.7 / 1.4 | 0 / 0 / 0 |
+| 2.5 | 14.5 / 15.4 / 16.6 | 57,000 / 60,000 / 66,000 | 877 / 872 / 878 | 0.0 / 0.0 / 0.0 | 44 / 34 / 42 | 4.7 / 4.2 / 6.0 | 0 / 0 / 0 |
+| 2.0 | 14.3 / 17.8 / 15.8 | 47,000 / 40,000 / 45,000 | 45 / 39 / 42 | 0.7 / 1.0 / 1.0 | 46 / 36 / 42 | 5.5 / 6.7 / 4.0 | 0 / 0 / 0 |
+| 1.5 | 15.4 / 15.7 / 14.7 | 20,000 / 20,000 / 23,000 | 19 / 17 / 16 | 2.3 / 2.3 / 2.3 | 43 / 35 / 43 | 6.0 / 6.5 / 5.3 | 0 / 0 / 0 |
+| 1.0 | 18.9 / 16.6 / 16.1 | 9,400 / 7,900 / 9,400 | 9 / 9 / 9 | 3.6 / 3.6 / 3.6 | 37 / 36 / 42 | 2.0 / 4.0 / 4.5 | 0 / 0 / 0 |
+| 0.5 | 20.3 / 21.1 / 20.1 | 3,600 / 3,800 / 4,100 | 6 / 6 / 6 | 4.7 / 4.7 / 4.7 | 38 / 35 / 38 | 2.6 / 2.3 / 2.5 | 0 / 0 / 0 |
+| 0.25 | 14.9 / 10.5 / 14.0 | 1,000 / 1,100 / 1,400 | 1.1 / 1.1 / 1.1 | 17.3 / 17.2 / 17.8 | 33 / 36 / 43 | 5.2 / 6.5 / 7.7 | 19 / 19 / 22 |
+| Today | 16.1 / 14.9 / 15.8 | 530 / 590 / 700 | 0.9 / 0.9 / 0.9 | 21.9 / 22.1 / 21.9 | 37 / 37 / 42 | 4.5 / 3.3 / 4.9 | 21 / 24 / 23 |
+
+- The mean from 2 to 1 Ga ago is now 14 to 19 °C instead of 4 to 7.
+- Plants reach the land near 0.5 Ga. Within 250 Ma oxygen nearly quadruples and CO₂ falls to a third, so the planets cool by 5 to 11 °C and ice spreads. On the Earth the long Carboniferous ice age followed the forests in the same way.
+- At their largest, the ice sheets lowered the sea by about 150 m, half as much as before.
+
+### Proof
+
+- Backend: 647 of 647 tests, both on the CPU and in automatic (GPU) mode. Nine are new.
+- Frontend: 536 of 536 tests, type check and build.
+- Browser: 116 of 116 tests. A later change made the distance map of the ice sheets faster without changing its result; the browser tests were not repeated after it.
+- The three histories ran without engine errors.
+- Step time: 13% longer (259 against 230 ms a step, 20 to 80 Ma after the start), mostly because the young planet now has ice, which erodes the ground.
+
+### Risks and open points
+
+- How long life needs to reach the land rests on one planet. Another could take half or twice as long.
+- How much plants speed up weathering is known only within a factor of ten, and it sets how far the climate cools when they arrive.
+- The day follows an average strength of the tides. [Dated rocks](https://arxiv.org/abs/2207.00438) give days up to 2.4 hours shorter between 1.5 and 0.5 Ga.
+- CO₂ of 8,000 to 9,400 ppm at 1 Ga lies above what [some ancient soils and microbes suggest](https://doi.org/10.1130/G39502.1), less than ten times the level before industry.
+- The effect of spin on heat transport is a middle course: simple models use its square, which is thought too strong.
+- Ice ages shorter than a step, of 0.02 to 0.4 Ma, are still missing. So is haze cooling the ground, which needs more methane than these planets have.
+- The season formula (Conrad, 1946) and the share of heat carried by vapour were not checked against their papers.
+
+### Unreal impact
+
+The height map that Unreal reads is unchanged, so its ice sheets have no domes.
+
 ## Deep Time: An Ageing Sun, Living Air, Ice, Impacts, and Terrain That Follows the Rock (2027-01-02)
 
 Takes up the three main limits left after R7 and the geological and atmospheric processes that an audit found missing. Images: [`images/deep-time.png`](images/deep-time.png).
@@ -65,12 +136,10 @@ Takes up the three main limits left after R7 and the geological and atmospheric 
 
 ### Risks and open points
 
-- Still missing: the lengthening day, seasons, bedrock sinking under ice, and ice ages shorter than a step.
-- Land plants spread as soon as oxygen allows, near 2 Ga. That is 1.5 Ga earlier than on the Earth, and it speeds up weathering from then on.
+- Fixed since, see above: the lengthening day, seasons, bedrock sinking under ice, early land plants, and the cold from 2 to 1 Ga ago.
+- Ice ages shorter than a step are still missing.
 - The pattern of hills, dunes and clouds is still invented between grid cells; only its character comes from the simulation.
-- From 2 to 1 Ga ago the planets are at 4 to 7 °C with large ice sheets. Rocks on the Earth show little ice for most of that time, so a warming process is probably missing, or weathering is too strong.
 - Haze only colours the sky. On the early Earth it may also have cooled the ground.
-- The methane, crater depth and ejecta formulas and the weathering constants come from the standard literature but were written from memory and not checked against the papers.
 - In steps of 50 to 100 Ma the first two or three steps of a new planet swing between about 9 and 30 °C before the climate settles. Steps of 10 Ma or less do not do this.
 
 ### Unreal impact

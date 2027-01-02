@@ -20,19 +20,26 @@ public static class CarbonCycle
 
     /// <summary>Outgassing beyond today's, as a multiple, when the planet was new and hot, and how fast it fades.</summary>
     private const double EarlyExcess = 3;
-    private const double CoolingMa = 1500;
+    public const double CoolingMa = 1500;
 
-    /// <summary>Share of the sink that is rock on land; the rest is the sea floor.</summary>
-    private const double LandShare = 0.8;
-    private const double LandCo2Exponent = 0.3, SeaFloorCo2Exponent = 0.25;
-    /// <summary>Warming (°C) that makes rock dissolve e times faster.</summary>
+    // Constants of both sinks lie in the ranges that Krissansen-Totton and others (2018) tested.
+    /// <summary>Share of today's sink that is rock on land; the rest, 2-11%, is the sea floor.</summary>
+    private const double LandShare = 0.93;
+    private const double LandCo2Exponent = 0.3;
+    /// <summary>Warming (°C) that makes rock on land dissolve e times faster.</summary>
     private const double WarmingPerFold = 14;
+    /// <summary>CO₂ reaches the rock under the sea only by making its water more acid.</summary>
+    private const double SeaFloorCo2Exponent = 0.15;
+    /// <summary>The same warming for sea-floor basalt, from an activation energy of 80 kJ/mol.</summary>
+    private const double SeaFloorWarmingPerFold = 8.4;
+    /// <summary>A hotter planet gives out more gas and also spreads faster, which offers fresh basalt.</summary>
+    private const double SpreadingExponent = 0.67;
     private const double ReferenceTemp = 15;
     /// <summary>Share of today's land surface that is land, which gives a land sink of 1.</summary>
-    private const double ReferenceLand = 0.29;
+    public const double ReferenceLand = 0.29;
     private const double ReferenceRunoffMm = 300;
-    /// <summary>Speed of weathering without roots and soil acids, against that under forest.</summary>
-    private const double BareWeathering = 0.3;
+    /// <summary>Speed of weathering without roots and soil acids, against that under forest: 0.1 to 1, unsettled.</summary>
+    private const double BareWeathering = 0.5;
     /// <summary>Plants (kg/m²) that bring it up to speed.</summary>
     private const double RootedBiomass = 5;
 
@@ -63,13 +70,14 @@ public static class CarbonCycle
     {
         co2 = Math.Clamp(co2, MinCo2, MaxCo2);
         var warmthNow = ClimateEngine.Co2Forcing(climateCo2 ?? co2);
+        var spreading = Math.Pow(Math.Max(0, supply), SpreadingExponent);
         double low = Math.Log(MinCo2), high = Math.Log(MaxCo2);
         for (var i = 0; i < 40; i++)
         {
             var middle = (low + high) / 2;
             var next = Math.Exp(middle);
             var warming = (ClimateEngine.Co2Forcing(next) - warmthNow) * ClimateEngine.WarmingPerWatt;
-            var excess = (next - co2) / (SupplyBarPerMa * deltaMa) + Sink(next, landSink, meanTempC, warming) - supply;
+            var excess = (next - co2) / (SupplyBarPerMa * deltaMa) + Sink(next, landSink, spreading, meanTempC, warming) - supply;
             if (excess > 0) high = middle; else low = middle;
         }
         return Math.Exp((low + high) / 2);
@@ -91,11 +99,11 @@ public static class CarbonCycle
         return co2;
     }
 
-    private static double Sink(double co2, double landSink, double meanTempC, double warming)
+    private static double Sink(double co2, double landSink, double spreading, double meanTempC, double warming)
     {
         var ratio = co2 / ReferenceCo2;
         return LandShare * landSink * Math.Pow(ratio, LandCo2Exponent) * Math.Exp(warming / WarmingPerFold)
-             + (1 - LandShare) * Math.Pow(ratio, SeaFloorCo2Exponent)
-               * Math.Exp((meanTempC + warming - ReferenceTemp) / WarmingPerFold);
+             + (1 - LandShare) * spreading * Math.Pow(ratio, SeaFloorCo2Exponent)
+               * Math.Exp((meanTempC + warming - ReferenceTemp) / SeaFloorWarmingPerFold);
     }
 }

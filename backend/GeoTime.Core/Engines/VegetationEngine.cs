@@ -23,6 +23,16 @@ public sealed class VegetationEngine(
     /// slow down clearly at 0-2% and not yet at 6%. Less oxygen also means no ozone to stop ultraviolet.
     /// </summary>
     public const double ROOT_O2_MIN = 0.02, ROOT_O2_FULL = 0.06;
+    /// <summary>
+    /// Time (Ma) that life takes from the first oxygen in the air to plants on land, and from mosses to
+    /// forests. The one planet we know took about 1,900 (2,400 to 470 Ma ago) and 80 (Morris and others, 2018).
+    /// </summary>
+    public const double LAND_PLANTS_MA = 1900, FORESTS_MA = 80;
+    /// <summary>
+    /// Oxygen share of the air from which that time counts: just above what sunlight alone makes, which is
+    /// how the first lasting oxygen is dated in rocks.
+    /// </summary>
+    public const double LASTING_O2 = 1e-5;
     public const double BASE_FIRE_PROB = 0.05;
     public const double DRY_PRECIP = 400;
     public const double FIRE_BIOMASS_THRESH = 10;
@@ -33,6 +43,8 @@ public sealed class VegetationEngine(
     private SimulationState? _state;
     private double _accumulator;
     private AtmosphericComposition? _air;
+    /// <summary>Time (Ma) with oxygen in the air so far; NaN when an older save does not say.</summary>
+    private double _oxygenatedMa;
     public bool Enabled { get; } = enabled;
 
     /// <param name="air">The air the plants breathe; null means enough oxygen.</param>
@@ -41,6 +53,7 @@ public sealed class VegetationEngine(
         _state = state;
         _air = air;
         _accumulator = 0;
+        _oxygenatedMa = 0;
     }
 
     public VegetationTickResult? Tick(double timeMa, double deltaMa)
@@ -52,12 +65,13 @@ public sealed class VegetationEngine(
         return last;
     }
 
-    /// <summary>Cross-tick state: [accumulator, RNG (8)].</summary>
+    /// <summary>Cross-tick state: [accumulator, RNG (8), time with oxygen].</summary>
     public double[] CaptureTickState()
     {
-        var s = new double[1 + Xoshiro256ss.StateDoubles];
+        var s = new double[2 + Xoshiro256ss.StateDoubles];
         s[0] = _accumulator;
         _rng.CopyStateTo(s.AsSpan(1));
+        s[^1] = _oxygenatedMa;
         return s;
     }
 
@@ -67,6 +81,7 @@ public sealed class VegetationEngine(
         if (s == null) return;
         if (s.Length > 0) _accumulator = s[0];
         if (s.Length > 1) _rng.RestoreStateFrom(s.AsSpan(1));
+        _oxygenatedMa = s.Length >= 2 + Xoshiro256ss.StateDoubles ? s[^1] : double.NaN;
     }
 
     public static double ComputeNPP(double tempC, double precipMm)
@@ -87,6 +102,10 @@ public sealed class VegetationEngine(
            * Math.Clamp(soilDepth / ROOTING_DEPTH, 0, 1)
            * Math.Clamp((o2 - ROOT_O2_MIN) / (ROOT_O2_FULL - ROOT_O2_MIN), 0, 1);
 
+    /// <summary>How far plants on land have come (0-1), after a time (Ma) with oxygen in the air.</summary>
+    public static double PlantEvolution(double oxygenatedMa)
+        => Math.Clamp((oxygenatedMa - LAND_PLANTS_MA) / FORESTS_MA, 0, 1);
+
     public static double ComputeFireProbability(double precip, double biomass)
     {
         if (biomass < FIRE_BIOMASS_THRESH) return 0;
@@ -105,6 +124,10 @@ public sealed class VegetationEngine(
         // determinism while allowing the main loop to run in parallel.
         var fireRolls = _fireRolls;
         var o2 = _air?.O2 ?? 0.21;
+        if (double.IsNaN(_oxygenatedMa))
+            _oxygenatedMa = o2 < LASTING_O2 ? 0 : Math.Max(0, timeMa - BiomatterEngine.REDUCTANT_CROSSOVER_MA);
+        if (o2 >= LASTING_O2) _oxygenatedMa += deltaMa;
+        var evolved = _air == null ? 1 : PlantEvolution(_oxygenatedMa);
         for (var i = 0; i < cc; i++)
             fireRolls[i] = _rng.Next();
 
@@ -126,7 +149,7 @@ public sealed class VegetationEngine(
                 var npp = ComputeNPP(temp, precip);
                 // Forests regrow within centuries, so over a step plants stand at what climate, soil
                 // and air allow, less the share that is always recovering from fire.
-                var biomass = StandingBiomass(npp, soilD, o2);
+                var biomass = evolved * StandingBiomass(npp, soilD, o2);
                 if (biomass > 0) { local.npp += npp; local.veg++; }
 
                 var fp = ComputeFireProbability(precip, biomass);

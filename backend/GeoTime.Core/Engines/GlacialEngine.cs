@@ -6,7 +6,22 @@ namespace GeoTime.Core.Engines;
 /// <summary>Glacial extent, ice accumulation/ablation, erosion, moraine deposition.</summary>
 public sealed class GlacialEngine(int gridSize)
 {
-    private const double GLACIATION_TEMP = -5;
+    // ── Snow against melt over a year ────────────────────────────────────────
+    /// <summary>Ice (mm of water) that melts per day for each °C above freezing: 3 for snow to 8 for ice.</summary>
+    private const double MELT_PER_DEGREE_DAY = 6;
+    /// <summary>Spread (°C) of single days around the season's mean (Reeh, 1991): warm spells melt ice too.</summary>
+    private const double DAILY_SPREAD = 4.5;
+    /// <summary>Distance (km) from the sea over which seasons grow from mild to harsh.</summary>
+    private const double CONTINENTAL_REACH_KM = 1200;
+    /// <summary>Summers on ice stay within this many °C of the yearly mean, since it reflects the Sun.</summary>
+    private const double ICE_SEASON = 17;
+    /// <summary>Cooling (°C) per km of height.</summary>
+    public const float LAPSE_RATE = 6.5f;
+    /// <summary>Ice sinks the rock under it by this share of its thickness: its density against the mantle's.</summary>
+    private const double BED_SINKING = 0.917 / 3.3;
+    /// <summary>Height (m) of ice 100 km inside its margin, which is how it stands when it moves onto new land.</summary>
+    private const double ADVANCING_ICE = ICE_PROFILE * 316;
+
     /// <summary>Erosion (m/Ma) per metre of ice on flat ground, where sheets are frozen to their bed; relief multiplies it.</summary>
     private const double GLACIAL_EROSION_RATE = 0.0005;
     private const double RELIEF_EROSION_FACTOR = 0.01;
@@ -46,20 +61,59 @@ public sealed class GlacialEngine(int gridSize)
     }
 
     /// <summary>
-    /// Cover all land that is cold enough to keep its snow, and high enough to lie above the snow line.
-    /// Each sheet is as thick as its distance to the margin allows.
+    /// Ice starts on land where a year's snow outlasts the summer, and spreads from there over ground that
+    /// would keep it once it is high and white. Each sheet is as thick as its distance to the margin allows.
     /// </summary>
-    private void GrowSheets(SimulationState state, double ela)
+    private void GrowSheets(SimulationState state)
     {
         var gs = gridSize;
-        var distance = _marginKm;
+        var distance = _distanceKm;
+        float[] height = state.HeightMap, temp = state.TemperatureMap, rain = state.PrecipitationMap;
+        Array.Clear(IceThickness);
+        var anyCold = false;
         for (var i = 0; i < distance.Length; i++)
         {
-            var frozen = state.HeightMap[i] > 0 && state.HeightMap[i] >= ela && state.TemperatureMap[i] < GLACIATION_TEMP;
-            distance[i] = frozen ? float.MaxValue : 0;
+            distance[i] = height[i] > 0 ? float.MaxValue : 0;
+            anyCold |= height[i] > 0 && temp[i] < 0;
         }
-        // Distance to the nearest ground without ice: two sweeps down and up, each looking back at the
-        // cells already done. Rows close on themselves, so each is run over twice.
+        if (!anyCold) return;
+        MeasureDistance(distance); // to the sea
+
+        const byte Bare = 0, MayKeepIce = 1, Ice = 2;
+        Parallel.For(0, gs, row =>
+        {
+            var latDeg = GridGeometry.RowLatDeg(row, gs);
+            for (var i = row * gs; i < (row + 1) * gs; i++)
+            {
+                _cover[i] = Bare;
+                if (height[i] <= 0 || temp[i] >= 0) continue;
+                var season = SeasonRange(latDeg, distance[i]);
+                if (YearlyBalance(temp[i], season, rain[i]) > 0) _cover[i] = Ice;
+                else if (YearlyBalance(temp[i] - LAPSE_RATE * IceSurface(ADVANCING_ICE) / 1000, Math.Min(season, ICE_SEASON), rain[i]) > 0)
+                    _cover[i] = MayKeepIce;
+            }
+        });
+        for (var i = 0; i < _cover.Length; i++)
+            if (_cover[i] == Ice) _spreading.Push(i);
+        Span<int> around = stackalloc int[4];
+        while (_spreading.TryPop(out var at))
+            foreach (var n in around[..GridGeometry.Neighbors4(at, gs, around)])
+                if (_cover[n] == MayKeepIce) { _cover[n] = Ice; _spreading.Push(n); }
+
+        for (var i = 0; i < distance.Length; i++) distance[i] = _cover[i] == Ice ? float.MaxValue : 0;
+        MeasureDistance(distance); // to the margin
+        var northKm = (float)(Math.PI * GridGeometry.EarthRadiusKm / gs);
+        // The margin lies on average half a cell outside the first frozen one.
+        Parallel.For(0, distance.Length, i => IceThickness[i] = distance[i] <= 0 ? 0
+            : (float)Math.Min(MAX_ICE_THICKNESS, ICE_PROFILE * Math.Sqrt(1000 * Math.Max(1, distance[i] - northKm / 2))));
+    }
+
+    /// <summary>Turn a map of zeros and MaxValue into the distance (km) of each cell to the nearest zero.</summary>
+    private void MeasureDistance(float[] distance)
+    {
+        var gs = gridSize;
+        // Two sweeps down and up, each looking back at the cells already done. Rows close on themselves,
+        // so each is run over twice.
         var northKm = (float)(Math.PI * GridGeometry.EarthRadiusKm / gs);
         for (var sweep = 0; sweep < 2; sweep++)
             for (var r = 0; r < gs; r++)
@@ -68,29 +122,55 @@ public sealed class GlacialEngine(int gridSize)
                 var before = sweep == 0 ? row - 1 : row + 1;
                 var eastKm = 2 * northKm * (float)GridGeometry.RowWeight(row, gs);
                 var slantKm = MathF.Sqrt(eastKm * eastKm + northKm * northKm);
-                int at = row * gs, behind = before * gs;
+                var behind = before >= 0 && before < gs ? distance.AsSpan(before * gs, gs) : default;
+                var here = distance.AsSpan(row * gs, gs);
                 var any = false;
                 for (var col = 0; col < gs; col++)
                 {
-                    if (distance[at + col] == 0) continue;
+                    if (here[col] == 0) continue;
                     any = true;
-                    if (before < 0 || before >= gs) continue;
-                    var least = Math.Min(distance[behind + col] + northKm, Math.Min(
-                        distance[behind + (col == 0 ? gs - 1 : col - 1)], distance[behind + (col == gs - 1 ? 0 : col + 1)]) + slantKm);
-                    if (least < distance[at + col]) distance[at + col] = least;
+                    if (behind.IsEmpty) continue;
+                    here[col] = Math.Min(here[col], Math.Min(behind[col] + northKm,
+                        Math.Min(behind[col == 0 ? gs - 1 : col - 1], behind[col == gs - 1 ? 0 : col + 1]) + slantKm));
                 }
                 if (!any) continue;
                 var near = float.MaxValue;
-                for (var k = 0; k < 2 * gs; k++) distance[at + k % gs] = near = Math.Min(distance[at + k % gs], near + eastKm);
+                for (var lap = 0; lap < 2; lap++)
+                    for (var col = 0; col < gs; col++) here[col] = near = Math.Min(here[col], near + eastKm);
                 near = float.MaxValue;
-                for (var k = 2 * gs - 1; k >= 0; k--) distance[at + k % gs] = near = Math.Min(distance[at + k % gs], near + eastKm);
+                for (var lap = 0; lap < 2; lap++)
+                    for (var col = gs - 1; col >= 0; col--) here[col] = near = Math.Min(here[col], near + eastKm);
             }
-        // The margin lies on average half a cell outside the first frozen one.
-        Parallel.For(0, distance.Length, i => IceThickness[i] = distance[i] <= 0 ? 0
-            : (float)Math.Min(MAX_ICE_THICKNESS, ICE_PROFILE * Math.Sqrt(1000 * Math.Max(1, distance[i] - northKm / 2))));
     }
 
-    private readonly float[] _marginKm = new float[gridSize * gridSize];
+    private readonly float[] _distanceKm = new float[gridSize * gridSize];
+    private readonly byte[] _cover = new byte[gridSize * gridSize];
+    private readonly Stack<int> _spreading = new();
+
+    /// <summary>How far (m) the top of an ice sheet stands above ground that carries none. The rest sinks.</summary>
+    public static double IceSurface(double thickness) => thickness * (1 - BED_SINKING);
+
+    /// <summary>
+    /// How much (°C) the warmest time of the year differs from the yearly mean, after Conrad (1946): it grows
+    /// with latitude and with distance from the sea, from 4 on a cool coast to 30 in Siberia.
+    /// </summary>
+    public static double SeasonRange(double latDeg, double seaKm)
+        => (14 + 100 * (1 - Math.Exp(-seaKm / CONTINENTAL_REACH_KM))) * Math.Sin((Math.Min(80, Math.Abs(latDeg)) + 10) * Math.PI / 180) / 3.4;
+
+    /// <summary>
+    /// Snow that falls in a year less what the warmth of the same year could melt (mm of water). Cold
+    /// winters do not make ice sheets; cool summers do.
+    /// </summary>
+    public static double YearlyBalance(double meanTemp, double season, double precipMm)
+    {
+        // One wave through the year with the same variance as the seasons and the weather together.
+        season = Math.Sqrt(season * season + 2 * DAILY_SPREAD * DAILY_SPREAD);
+        if (meanTemp >= season) return -MELT_PER_DEGREE_DAY * 365 * meanTemp;
+        if (meanTemp <= -season) return precipMm;
+        var thaw = Math.Acos(-meanTemp / season); // half the thaw, as an angle of the year
+        return precipMm * (1 - thaw / Math.PI)
+            - MELT_PER_DEGREE_DAY * 365 / Math.PI * (season * Math.Sin(thaw) + meanTemp * thaw);
+    }
 
     public double ComputeELA(float[] temperatureMap)
     {
@@ -121,7 +201,7 @@ public sealed class GlacialEngine(int gridSize)
         var cc = gridSize * gridSize;
         Span<int> neighborBuffer = stackalloc int[4];
 
-        GrowSheets(state, ela);
+        GrowSheets(state);
 
         // ── Erosion and moraines (in order, since cells affect their neighbours) ──
         Array.Clear(MeltwaterLoad);

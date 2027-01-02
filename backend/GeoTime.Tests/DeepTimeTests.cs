@@ -42,12 +42,44 @@ public class DeepTimeTests
         Assert.InRange(ClimateEngine.Co2Forcing(0.05), 37, 39.5);     // 38.1 W/m² at 50,000 ppm
         Assert.Equal(0, ClimateEngine.MethaneForcing(0.7e-6), 6);
         double last = ClimateEngine.MethaneForcing(0);
-        for (var ch4 = 1e-7; ch4 < 1e-2; ch4 *= 1.2)
+        for (var ch4 = 1e-7; ch4 < 9e-4; ch4 *= 1.2)
         {
             var now = ClimateEngine.MethaneForcing(ch4);
             Assert.InRange(now - last, 0, 1);
             last = now;
         }
+        // Byrne and Goldblatt (2014): 7.2 W/m² at 100 ppm, 9 at most, and less beyond 1,000 ppm.
+        double From0(double ch4) => ClimateEngine.MethaneForcing(ch4) - ClimateEngine.MethaneForcing(0);
+        Assert.InRange(From0(1e-4), 6.9, 7.6);
+        Assert.InRange(From0(1e-3), 8.5, 9.3);
+        Assert.True(From0(1e-2) < From0(1e-3));
+        Assert.InRange(ClimateEngine.Co2Forcing(0.01), 22, 27);
+        Assert.InRange(ClimateEngine.Co2Forcing(0.2), 48, 53);
+    }
+
+    [Fact]
+    public void Day_WasShorter()
+    {
+        Assert.Equal(24, ClimateEngine.DayHours(0), 9);
+        Assert.InRange(ClimateEngine.DayHours(-500), 21.5, 23.5);
+        Assert.InRange(ClimateEngine.DayHours(-2500), 17, 19.5);
+        Assert.InRange(ClimateEngine.DayHours(-4500), 6, 12);
+        // Belts of wind and rain crowd towards the equator.
+        Assert.Equal(40, ClimateEngine.BeltLatitude(40, 0), 9);
+        Assert.Equal(-90, ClimateEngine.BeltLatitude(-90, -4000), 9);
+        Assert.True(ClimateEngine.BeltLatitude(24, -4000) > 27);
+        Assert.True(ClimateEngine.ZonalWind(ClimateEngine.BeltLatitude(28, 0)).u < 0);
+        Assert.True(ClimateEngine.ZonalWind(ClimateEngine.BeltLatitude(28, -4000)).u > 0);
+    }
+
+    [Fact]
+    public void Poles_ChangeMoreThanTheTropics()
+    {
+        Assert.Equal(50, ClimateEngine.PoleCooling(0, 15), 6);
+        Assert.InRange(ClimateEngine.PoleCooling(0, 25), 32, 42);
+        Assert.InRange(ClimateEngine.PoleCooling(0, 9), 53, 60);
+        Assert.InRange(ClimateEngine.PoleCooling(0, 200), 1, 30);
+        Assert.InRange(ClimateEngine.PoleCooling(-4500, -40), 50, 250);
     }
 
     [Fact]
@@ -135,6 +167,9 @@ public class DeepTimeTests
         Assert.Equal(1e-3, BiomatterEngine.Methane(0, 1), 9);
         Assert.InRange(BiomatterEngine.Methane(0.21, 1.3), 0.3e-6, 2e-6);
         Assert.Equal(0, BiomatterEngine.Methane(0, 0));
+        // Mats on land keep it up while there is little oxygen, and no longer today.
+        Assert.InRange(BiomatterEngine.Methane(0.005, 1, 0.2), 28e-6, 140e-6);
+        Assert.InRange(BiomatterEngine.Methane(0.21, 1, 0.2), 0.5e-6, 1e-6);
     }
 
     [Fact]
@@ -184,6 +219,47 @@ public class DeepTimeTests
         Array.Fill(state.TemperatureMap, 10f);
         engine.Tick(-9, 1, state, strat, new Xoshiro256ss(1));
         Assert.Equal(0, engine.MeltedLayerM());
+    }
+
+    [Theory]
+    [InlineData(-8, 65, 20, 1000, true)]    // a wet, cold coast, as in southern Greenland
+    [InlineData(-2, 70, 20, 800, false)]    // a mild one, as in northern Norway
+    [InlineData(-15, 65, 2500, 400, false)] // Siberia: harsh winters, but warm summers
+    [InlineData(-3, 47, 300, 1500, false)]  // high, but not high enough in the Alps
+    [InlineData(-30, 80, 1000, 100, true)]  // inland Antarctica
+    public void Ice_NeedsCoolSummers(double temp, double lat, double seaKm, double precip, bool grows)
+        => Assert.Equal(grows, GlacialEngine.YearlyBalance(temp, GlacialEngine.SeasonRange(lat, seaKm), precip) > 0);
+
+    [Fact]
+    public void Seasons_MatchKnownPlaces()
+    {
+        Assert.InRange(GlacialEngine.SeasonRange(62, 2000), 23, 32); // Yakutsk, 29
+        Assert.InRange(GlacialEngine.SeasonRange(50, 500), 9, 14);   // Prague, 10
+        Assert.InRange(GlacialEngine.SeasonRange(0, 50), 0.3, 2);
+        Assert.Equal(1000, GlacialEngine.YearlyBalance(-30, 10, 1000));
+        Assert.True(GlacialEngine.YearlyBalance(0, 10, 1000) > GlacialEngine.YearlyBalance(0, 20, 1000));
+    }
+
+    [Fact]
+    public void IceSheet_SpreadsInland_ButNotOverTheSea()
+    {
+        // Snow lasts on the cool coast at columns 0-2; ice from there covers the plain whose summers
+        // are too warm for snow. An island with the climate of the plain stays bare.
+        const int gs = 64;
+        var state = World(gs, (r, c) => r is >= 8 and < 14 && c is < 20 or >= 40 and < 50 ? 500f : -3000f, -2);
+        for (var i = 0; i < state.CellCount; i++)
+        {
+            var inland = i / gs is >= 9 and < 13 && i % gs is < 19 or >= 41 and < 49;
+            state.TemperatureMap[i] = i % gs < 3 ? -32 : inland ? -8 : -2;
+        }
+        var strat = new StratigraphyStack();
+        for (var i = 0; i < state.CellCount; i++) strat.InitializeBasement(i, state.HeightMap[i] < 0, -1000);
+        for (var i = 0; i < state.CellCount; i++) state.PrecipitationMap[i] = 2000;
+        var engine = new GlacialEngine(gs);
+        engine.Tick(-10, 1, state, strat, new Xoshiro256ss(1));
+        Assert.True(engine.IceThickness[11 * gs + 10] > 1000);
+        Assert.Equal(0, engine.IceThickness[11 * gs + 30]); // sea
+        Assert.Equal(0, engine.IceThickness[11 * gs + 45]); // island
     }
 
     // ── Impacts ───────────────────────────────────────────────────────────────

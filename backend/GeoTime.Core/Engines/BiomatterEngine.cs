@@ -64,10 +64,18 @@ public sealed class BiomatterEngine(
     /// </summary>
     public const double CH4_ANOXIC = 1e-3;
     /// <summary>
-    /// O₂ at which oxidation halves CH₄, and how steeply it falls beyond. This leaves about 7 ppm at 1% O₂
-    /// (Olson and others, 2016) and today's 0.8 ppm at 21%.
+    /// O₂ at which oxidation halves CH₄, and how steeply it falls beyond. This leaves about 9 ppm at 0.5% O₂
+    /// (Reinhard and others, 2020, find 10) and today's 0.8 ppm at 21%.
     /// </summary>
     private const double CH4_OXIDATION_O2 = 1e-5, CH4_OXIDATION_EXPONENT = 0.72;
+    /// <summary>
+    /// CH₄ share of the air that microbial mats on wet, warm land add while there is little oxygen. No
+    /// sulphate eats it there, as it does at sea, and a thin ozone layer already guards it: 28 to 140 ppm with
+    /// mats on a tenth of the land (Zhao and others, 2018).
+    /// </summary>
+    private const double CH4_MATS = 63e-6;
+    /// <summary>O₂ that stops half of that, a tenth of today's, and how steeply.</summary>
+    private const double MATS_O2 = 0.02, MATS_EXPONENT = 3;
 
     // ── Oxygen budget ─────────────────────────────────────────────────────────
     // dO₂/dt = burial source − reductant sink(t) − k·√O₂. All inputs are area means, so the
@@ -77,11 +85,20 @@ public sealed class BiomatterEngine(
     /// <summary>O₂ released by organic burial at reference productivity (fraction/Myr).</summary>
     public const double O2_SOURCE_RATE = 0.004;
 
-    /// <summary>Time (Ma) at which the reductant sink has faded to the reference O₂ source.</summary>
+    /// <summary>Time (Ma) at which the reductant sink has faded to the reference O₂ source of a planet without land plants.</summary>
     public const double REDUCTANT_CROSSOVER_MA = -2400;
 
-    /// <summary>E-folding time (Myr) of the reductant supply as the mantle cools.</summary>
-    public const double REDUCTANT_DECAY_MYR = 1000;
+    /// <summary>E-folding time (Myr) of the reductant supply as the mantle cools; outgassing fades as fast.</summary>
+    public const double REDUCTANT_DECAY_MYR = CarbonCycle.CoolingMa;
+
+    /// <summary>
+    /// Share of the source that is life at sea. Plants on land, whose remains hold far more carbon for the
+    /// same phosphorus, bury the other half (Lenton and others, 2016). Without them O₂ stays near a quarter
+    /// of today's.
+    /// </summary>
+    public const double MARINE_SOURCE_SHARE = 0.5;
+    /// <summary>Plant mass (kg/m²) of today's land, averaged over the whole planet (Whittaker and Likens, 1975).</summary>
+    private const double PLANTS_REFERENCE = 3.6;
 
     /// <summary>O₂ level reached at reference productivity once the reductants are gone.</summary>
     public const double O2_EQUILIBRIUM = 0.23;
@@ -127,8 +144,8 @@ public sealed class BiomatterEngine(
     /// <summary>Minimum burial depth for kerogen formation (m).</summary>
     public const double OIL_WINDOW_MIN_DEPTH = 2000.0;
 
-    /// <summary>O₂ threshold for oxygenation event (fraction).</summary>
-    public const double OXYGENATION_THRESHOLD = 0.02;
+    /// <summary>O₂ threshold for oxygenation event (fraction): 1% of today's, where an ozone layer closes.</summary>
+    public const double OXYGENATION_THRESHOLD = 0.002;
 
     /// <summary>O₂ threshold for aerobic marine life (fraction).</summary>
     public const double AEROBIC_MARINE_O2 = 0.001;
@@ -305,7 +322,7 @@ public sealed class BiomatterEngine(
         var biogenicLayers = 0;
 
         // Area-weighted sums, turned into planet means below.
-        double cyanoSum = 0, planktonSum = 0, tempSum = 0, biomatterSum = 0, weatheringSum = 0;
+        double cyanoSum = 0, planktonSum = 0, tempSum = 0, biomatterSum = 0, weatheringSum = 0, plantSum = 0, matSum = 0;
         double weightSum = 0;
 
         double weight = 0;
@@ -367,6 +384,8 @@ public sealed class BiomatterEngine(
                 double soilD = sv.SoilDepthMap[i];
                 double vegBio = sv.BiomassMap[i];
                 weatheringSum += weight * CarbonCycle.RockWeathering(temp, sv.PrecipitationMap[i], vegBio);
+                plantSum += weight * vegBio;
+                matSum += weight * Math.Clamp(temp / 10, 0, 1) * Math.Min(1, sv.PrecipitationMap[i] / 1000);
                 var fungiP = FungiProductivity(temp, soilD, vegBio, atmo.O2);
 
                 if (fungiP > 0)
@@ -393,12 +412,13 @@ public sealed class BiomatterEngine(
             oilShaleLayers = ProcessPetroleumConversion(timeMa, cc);
 
         // ── Atmosphere feedback ───────────────────────────────────────────────
-        atmo.O2 = StepOxygen(atmo.O2, timeMa, deltaMa, cyanoSum / weightSum, planktonSum / weightSum);
+        atmo.O2 = StepOxygen(atmo.O2, timeMa, deltaMa, cyanoSum / weightSum, planktonSum / weightSum,
+            plantSum / weightSum);
         _erupted += (_eruptedThisStep - _erupted) * (1 - Math.Exp(-deltaMa / ERUPTION_MEMORY_MA));
         var supply = CarbonCycle.Supply(timeMa) - EXPLOSIVE_SHARE + _erupted * ERUPTED_SHARE;
         atmo.CO2 = _settledCo2 = CarbonCycle.Step(_settledCo2, supply,
             CarbonCycle.LandSink(weatheringSum / weightSum), tempSum / weightSum, deltaMa, _climateCo2);
-        atmo.CH4 = Methane(atmo.O2, LifeActivity(cyanoSum / weightSum, planktonSum / weightSum));
+        atmo.CH4 = Methane(atmo.O2, LifeActivity(cyanoSum / weightSum, planktonSum / weightSum), matSum / weightSum);
 
         // ── Events ────────────────────────────────────────────────────────────
         var meanProductivity = biomatterSum / weightSum;
@@ -616,13 +636,15 @@ public sealed class BiomatterEngine(
            + PLANKTON_SOURCE_SHARE * Math.Min(1, Math.Max(0, planktonMean) / PLANKTON_REFERENCE);
 
     /// <summary>
-    /// Advance atmospheric O₂. Inputs are planet-mean productivities (kg C/m²/Myr).
+    /// Advance atmospheric O₂. Inputs are planet-mean productivities (kg C/m²/Myr) and plants (kg/m²).
     /// Solved implicitly, so any step size is stable.
     /// </summary>
-    public static double StepOxygen(double o2, double timeMa, double deltaMa, double cyanoMean, double planktonMean)
+    public static double StepOxygen(double o2, double timeMa, double deltaMa, double cyanoMean, double planktonMean,
+        double plantMean = 0)
     {
-        var source = O2_SOURCE_RATE * LifeActivity(cyanoMean, planktonMean);
-        var reductants = O2_SOURCE_RATE * Math.Exp(-(timeMa - REDUCTANT_CROSSOVER_MA) / REDUCTANT_DECAY_MYR);
+        var source = O2_SOURCE_RATE * (MARINE_SOURCE_SHARE * LifeActivity(cyanoMean, planktonMean)
+            + (1 - MARINE_SOURCE_SHARE) * Math.Min(1, plantMean / PLANTS_REFERENCE));
+        var reductants = O2_SOURCE_RATE * MARINE_SOURCE_SHARE * Math.Exp(-(timeMa - REDUCTANT_CROSSOVER_MA) / REDUCTANT_DECAY_MYR);
 
         // x + dt·k·√x = c, a quadratic in √x
         var c = o2 + deltaMa * (source - reductants);
@@ -637,8 +659,10 @@ public sealed class BiomatterEngine(
     /// what microbes make balances what oxygen and sunlight destroy.
     /// </summary>
     /// <param name="activity">From <see cref="LifeActivity"/>: methane comes from what rots.</param>
-    public static double Methane(double o2, double activity)
-        => CH4_ANOXIC * activity / (1 + Math.Pow(Math.Max(0, o2) / CH4_OXIDATION_O2, CH4_OXIDATION_EXPONENT));
+    /// <param name="matShare">Share of the planet that is warm, wet land.</param>
+    public static double Methane(double o2, double activity, double matShare = 0)
+        => CH4_ANOXIC * activity / (1 + Math.Pow(Math.Max(0, o2) / CH4_OXIDATION_O2, CH4_OXIDATION_EXPONENT))
+           + CH4_MATS * matShare / CarbonCycle.ReferenceLand / (1 + Math.Pow(Math.Max(0, o2) / MATS_O2, MATS_EXPONENT));
 }
 
 /// <summary>Result of a biomatter engine tick.</summary>

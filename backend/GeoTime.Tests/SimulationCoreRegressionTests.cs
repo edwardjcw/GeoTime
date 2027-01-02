@@ -419,9 +419,10 @@ public class SimulationCoreRegressionTests
         double o2 = 0.21, onset = 0;
         for (var t = -4500.0; t <= 0; t += 5)
         {
-            o2 = BiomatterEngine.StepOxygen(o2, t, 5, cyano, plankton);
+            o2 = BiomatterEngine.StepOxygen(o2, t, 5, cyano, plankton, t > -400 ? 4 : 0);
             if (t is > -4300 and < -2800) Assert.True(o2 < 1e-3, $"O2 was {o2} at {t}");
-            if (onset == 0 && t > -4300 && o2 > 0.01) onset = t;
+            if (onset == 0 && t > -4300 && o2 > 1e-3) onset = t;
+            if (t is > -1800 and < -800) Assert.InRange(o2, 0.002, 0.05); // plants on land bring the rest
             Assert.InRange(o2, 0, BiomatterEngine.O2_MAX);
         }
         Assert.InRange(onset, -2700, -2200);

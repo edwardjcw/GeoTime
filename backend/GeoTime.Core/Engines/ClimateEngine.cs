@@ -25,9 +25,23 @@ public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
     private const double ALBEDO_ICE = 0.85;
     private const double SNOWBALL_THRESHOLD = -10;
 
-    // Sea-level temperature profile: equator 28 C, poles -22 C, area mean about 11 C.
+    // Sea-level temperature profile today: equator 28 C, poles -22 C, area mean about 11 C.
     private const double EQUATOR_TEMP = 28;
     private const double POLE_COOLING = 50;
+    /// <summary>
+    /// Heat (W/m² per °C) that air and sea carry towards the poles today, in the energy balance models
+    /// of Budyko, Sellers and North.
+    /// </summary>
+    private const double HEAT_TRANSPORT = 0.6;
+    /// <summary>Part of it that moves as water vapour, of which air holds 6.5% more for each °C.</summary>
+    private const double VAPOUR_SHARE = 0.5, VAPOUR_PER_DEGREE = 0.065;
+    private const double REFERENCE_TEMP = 15;
+
+    // ── Spin ─────────────────────────────────────────────────────────────────
+    private const double DAY_HOURS = 24;
+    /// <summary>Spin of the Moon's orbit against that of the planet today.</summary>
+    private const double MOON_SPIN = 4.86;
+    private const double MOON_AGE_MA = 4500;
 
     // ── Ice-albedo feedback ──────────────────────────────────────────────────
     /// <summary>Surface albedo at which the profile above holds without correction.</summary>
@@ -73,14 +87,17 @@ public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
         var alpha = Math.Min(1, deltaMa * 0.5);
         // Uses the ice left by the previous tick, so the feedback acts through time.
         var dT_albedo = AlbedoTemperatureChange(MeanSurfaceAlbedo(state));
+        var mean = MeanSeaLevelTemperature + dT_global + dT_albedo;
+        var contrast = PoleCooling(timeMa, mean);
 
         Parallel.For(0, gridSize, row =>
         {
             var latDeg = GridGeometry.RowLatDeg(row, gridSize);
-            var T_row = SeaLevelTemperature(latDeg) + dT_global + dT_albedo;
-            var currents = CurrentWarmth(state.HeightMap, row);
+            var s = Math.Sin(latDeg * Math.PI / 180);
+            var T_row = mean + contrast * (1.0 / 3 - s * s);
+            var currents = CurrentWarmth(state.HeightMap, row, timeMa);
             // The circulation is zonal, so the wind is the same for the whole row.
-            var (u, v) = ZonalWind(latDeg);
+            var (u, v) = ZonalWind(BeltLatitude(latDeg, timeMa));
             for (var col = 0; col < gridSize; col++)
             {
                 var i = row * gridSize + col;
@@ -137,22 +154,66 @@ public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
     /// </summary>
     public static double SunBrightness(double timeMa) => 1 / (1 - 0.4 * timeMa / SUN_AGE_MA);
 
-    /// <summary>Extra heat (W/m²) from CO₂ against the reference level, good to 5% CO₂ (Byrne and Goldblatt, 2014).</summary>
+    /// <summary>
+    /// Hours in a day. Tides move the Moon out, with a pull that falls steeply with distance, and its
+    /// orbit takes up the spin that the planet loses: 8 hours at the start, 18.5 at 2,500 Ma ago.
+    /// </summary>
+    public static double DayHours(double timeMa)
+    {
+        var moonDistance = Math.Pow(Math.Clamp(1 + timeMa / MOON_AGE_MA, 1e-3, 1), 2.0 / 13);
+        return DAY_HOURS / (1 + MOON_SPIN * (1 - Math.Sqrt(moonDistance)));
+    }
+
+    /// <summary>
+    /// Latitude at which today's planet has the winds and rain that this latitude has on a planet that
+    /// spins faster. Its Hadley cells, which end at 30° today, are narrower: their width goes with the
+    /// cube root of the day (Mitchell and Hill, 2021).
+    /// </summary>
+    public static double BeltLatitude(double latDeg, double timeMa)
+    {
+        var edge = 30 * Math.Cbrt(DayHours(timeMa) / DAY_HOURS);
+        var absLat = Math.Abs(latDeg);
+        return Math.Sign(latDeg) * (absLat < edge ? absLat * 30 / edge : 30 + (absLat - edge) * 60 / (90 - edge));
+    }
+
+    /// <summary>
+    /// How much colder (°C) the poles are than the equator. Sunlight drives the difference and heat
+    /// carried poleward wears it down (North, 1975). Warm air carries more, as vapour; on a planet that spins
+    /// fast, small eddies carry less. So the poles warm and cool more than the tropics.
+    /// </summary>
+    public static double PoleCooling(double timeMa, double meanTemp)
+    {
+        // This pattern of heat spreads six times as fast as the coefficient says: 2·(2 + 1).
+        var carried = 6 * HEAT_TRANSPORT * DayHours(timeMa) / DAY_HOURS
+            * (1 - VAPOUR_SHARE + VAPOUR_SHARE * Math.Exp(VAPOUR_PER_DEGREE * (Math.Min(meanTemp, 60) - REFERENCE_TEMP)));
+        const double lost = 1 / WarmingPerWatt;
+        return POLE_COOLING * SunBrightness(timeMa) * (lost + 6 * HEAT_TRANSPORT) / (lost + carried);
+    }
+
+    /// <summary>
+    /// Extra heat (W/m²) from CO₂ against the reference level. Byrne and Goldblatt (2014) find 26 W/m² at
+    /// 1% and the 50 that the young Sun lacked at 20% CO₂; this gives 24 and 52.
+    /// </summary>
     public static double Co2Forcing(double co2)
     {
         var x = Math.Log(Math.Max(co2, 1e-7) / CO2_REF);
         return 5.32 * x + (x > 0 ? 0.39 * x * x : 0);
     }
 
-    /// <summary>The same for methane: with its square root while scarce, then ever more slowly.</summary>
+    /// <summary>
+    /// The same for methane: with its square root while scarce, then ever more slowly. Beyond 100 ppm it
+    /// also catches sunlight high in the air, so the gain peaks at 9 W/m² near 1,000 ppm and then
+    /// shrinks (Byrne and Goldblatt, 2014).
+    /// </summary>
     public static double MethaneForcing(double ch4)
     {
-        const double scarce = 2.5e-6;
+        const double scarce = 2.5e-6, plenty = 1e-4;
         var little = Math.Min(Math.Max(ch4, 0), scarce);
         var forcing = 1173 * (Math.Sqrt(little) - Math.Sqrt(CH4_REF)) - 71636 * (little - CH4_REF);
         if (ch4 <= scarce) return forcing;
-        var x = Math.Log(ch4 / scarce);
-        return forcing + 0.8 * x + 0.2 * x * x;
+        var x = Math.Log(Math.Min(ch4, plenty) / scarce);
+        var decades = Math.Clamp(Math.Log10(ch4 / plenty), 0, 2);
+        return forcing + 0.8 * x + 0.2 * x * x + 1.6 * (1 - (1 - decades) * (1 - decades));
     }
 
     /// <summary>Warming (°C) of the whole planet against today, from the age of the Sun and the gases in the air.</summary>
@@ -164,10 +225,10 @@ public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
     /// Warmth (°C) that ocean gyres bring to each cell of a row, over sea and, carried by the wind, over
     /// land. It only moves heat along the row, so the row's mean is zero.
     /// </summary>
-    internal double[] CurrentWarmth(float[] height, int row)
+    internal double[] CurrentWarmth(float[] height, int row, double timeMa = 0)
     {
         var warmth = new double[gridSize];
-        var latDeg = GridGeometry.RowLatDeg(row, gridSize);
+        var latDeg = BeltLatitude(GridGeometry.RowLatDeg(row, gridSize), timeMa); // winds drive the gyres
         var absLat = Math.Abs(latDeg);
         // Subtropical gyres turn one way, subpolar ones the other; they meet near 40 degrees.
         var gyre = absLat is > 8 and < 72 ? Math.Sin((absLat - 40) / 32 * Math.PI) * (absLat < 40 ? 0.6 : 1) : 0;

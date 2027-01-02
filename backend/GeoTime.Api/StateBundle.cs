@@ -29,7 +29,21 @@ public static class StateBundle
         var cells = s.CellCount;
         var bundle = new byte[ByteLength(cells)];
         var at = 0;
-        foreach (var map in new[] { s.HeightMap, s.TemperatureMap, s.PrecipitationMap })
+        // What one sees on an ice sheet is its top, high above the rock that it weighs down, and as cold as that.
+        float[] height = s.HeightMap, temperature = s.TemperatureMap;
+        if (sim.GetIceThickness() is { } ice)
+        {
+            height = (float[])height.Clone();
+            temperature = (float[])temperature.Clone();
+            for (var i = 0; i < cells; i++)
+            {
+                if (ice[i] <= 0) continue;
+                var top = (float)GlacialEngine.IceSurface(ice[i]);
+                height[i] += top;
+                temperature[i] -= GlacialEngine.LAPSE_RATE * top / 1000;
+            }
+        }
+        foreach (var map in new[] { height, temperature, s.PrecipitationMap })
         {
             Buffer.BlockCopy(map, 0, bundle, at, cells * sizeof(float));
             at += cells * sizeof(float);

@@ -47,7 +47,7 @@ export function landform(rock: RockType, soilM: number, ice: number, plantsKg: n
   const gusts = 0.5 + 0.5 * ramp(1, 4, windMs);
   const dunes = dry * bare * (1 - ice) * gusts * ramp(0.02, 0.3, soilM);
   return {
-    rugged: (STRENGTH[rock] ?? 1) * (1 - 0.7 * ice) * (1 - 0.5 * dunes),
+    rugged: (STRENGTH[rock] ?? 1) * (1 - 0.95 * ice) * (1 - 0.5 * dunes),
     smooth: Math.max(creep, 0.9 * ice),
     dunes,
   };
