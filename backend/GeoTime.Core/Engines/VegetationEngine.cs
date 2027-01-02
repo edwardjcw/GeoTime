@@ -14,8 +14,15 @@ public sealed class VegetationEngine(
     bool enabled = true)
 {
     public const double MAX_BIOMASS = 40;
-    public const double MIN_GRASS_PRECIP = 250;
-    public const double MIN_GRASS_SOIL = 0.1;
+    /// <summary>Plant growth (g/m² a year) of a tropical rainforest, which carries the most biomass.</summary>
+    public const double RAINFOREST_NPP = 2200;
+    /// <summary>Soil (m) that forests need to stand at their full weight.</summary>
+    public const double ROOTING_DEPTH = 0.5;
+    /// <summary>
+    /// Oxygen share of the air at which roots suffocate, and at which they breathe freely. Barley roots
+    /// slow down clearly at 0-2% and not yet at 6%. Less oxygen also means no ozone to stop ultraviolet.
+    /// </summary>
+    public const double ROOT_O2_MIN = 0.02, ROOT_O2_FULL = 0.06;
     public const double BASE_FIRE_PROB = 0.05;
     public const double DRY_PRECIP = 400;
     public const double FIRE_BIOMASS_THRESH = 10;
@@ -25,9 +32,16 @@ public sealed class VegetationEngine(
     private readonly double[] _fireRolls = new double[gridSize * gridSize];
     private SimulationState? _state;
     private double _accumulator;
+    private AtmosphericComposition? _air;
     public bool Enabled { get; } = enabled;
 
-    public void Initialize(SimulationState state) { _state = state; _accumulator = 0; }
+    /// <param name="air">The air the plants breathe; null means enough oxygen.</param>
+    public void Initialize(SimulationState state, AtmosphericComposition? air = null)
+    {
+        _state = state;
+        _air = air;
+        _accumulator = 0;
+    }
 
     public VegetationTickResult? Tick(double timeMa, double deltaMa)
     {
@@ -63,7 +77,15 @@ public sealed class VegetationEngine(
         return Math.Max(0, Math.Min(nppT, nppP));
     }
 
-    public static double NppToBiomassRate(double npp) => npp / 1000 * 0.5;
+    /// <summary>
+    /// Plant mass (kg/m²) that a place carries once grown, from plant growth (g/m² a year). Trees keep
+    /// what they grow for decades and grass for a year or so, so mass rises faster than growth:
+    /// roughly 1 in tundra, 9 in boreal forest and 40 in rainforest (Whittaker and Likens, 1975).
+    /// </summary>
+    public static double StandingBiomass(double npp, double soilDepth, double o2)
+        => MAX_BIOMASS * Math.Pow(Math.Min(1, npp / RAINFOREST_NPP), 1.5)
+           * Math.Clamp(soilDepth / ROOTING_DEPTH, 0, 1)
+           * Math.Clamp((o2 - ROOT_O2_MIN) / (ROOT_O2_FULL - ROOT_O2_MIN), 0, 1);
 
     public static double ComputeFireProbability(double precip, double biomass)
     {
@@ -82,6 +104,7 @@ public sealed class VegetationEngine(
         // Pre-generate per-cell fire random rolls sequentially to maintain
         // determinism while allowing the main loop to run in parallel.
         var fireRolls = _fireRolls;
+        var o2 = _air?.O2 ?? 0.21;
         for (var i = 0; i < cc; i++)
             fireRolls[i] = _rng.Next();
 
@@ -97,25 +120,18 @@ public sealed class VegetationEngine(
                 // tick, so bare land whose climate or soil became habitable would never be colonised.
                 double h = sv.HeightMap[i], temp = sv.TemperatureMap[i];
                 double precip = sv.PrecipitationMap[i], soilD = sv.SoilDepthMap[i];
-                double biomass = sv.BiomassMap[i];
 
                 if (h <= 0 || temp < -10 || precip < 50) { sv.BiomassMap[i] = 0; return local; }
 
                 var npp = ComputeNPP(temp, precip);
-                var canGrow = precip >= MIN_GRASS_PRECIP && soilD >= MIN_GRASS_SOIL;
-                if (canGrow && npp > 0)
-                {
-                    biomass = Math.Min(MAX_BIOMASS, biomass + NppToBiomassRate(npp) * deltaMa);
-                    local.npp += npp; local.veg++;
-                }
+                // Forests regrow within centuries, so over a step plants stand at what climate, soil
+                // and air allow, less the share that is always recovering from fire.
+                var biomass = StandingBiomass(npp, soilD, o2);
+                if (biomass > 0) { local.npp += npp; local.veg++; }
 
                 var fp = ComputeFireProbability(precip, biomass);
-                if (fp > 0 && fireRolls[i] < fp * deltaMa)
-                {
-                    var burned = biomass * FIRE_BURN_FRAC;
-                    biomass -= burned; local.fire++;
-                    // Note: bus.Emit is deferred to avoid concurrent access.
-                }
+                biomass *= 1 - FIRE_BURN_FRAC * fp;
+                if (fireRolls[i] < fp * deltaMa) local.fire++; // events are sent after the loop
 
                 sv.BiomassMap[i] = (float)biomass;
                 local.bio += biomass;

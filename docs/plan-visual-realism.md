@@ -97,7 +97,7 @@ Files: `globe-renderer.ts`, `Program.cs`, `backend-client.ts`, `VegetationEngine
 - Extend the state bundle with biomass, ice thickness, cloud cover and river flow as one byte per cell: about 1 MB on top of today's 3 MB.
 - Blend muted, satellite-like colours continuously over temperature and rainfall, with no hard classes. Green comes from simulated biomass; bare ground takes its colour from rock and soil.
 - Draw snow, land ice and sea ice from simulated ice and temperature, with soft edges.
-- Add eras: dark volcanic rock and a hazy sky first, then bare rock in browns and reds once oxygen rises, and green land only after plants appear, about 470 Ma ago. Gate plant growth by time in `VegetationEngine`, and check the knock-on effects on climate and oxygen.
+- Add eras: dark volcanic rock and a hazy sky first, then bare rock in browns and reds once oxygen rises, and green land only once the simulated air holds enough oxygen for roots (changed from a fixed date, 470 Ma ago, which is Earth's own history). Check the knock-on effects on climate and oxygen.
 - Interpolate climate smoothly from the 128 grid and apply cooling with height at full resolution, so snow lines follow mountains.
 
 Done when: no visible blocks or class edges; the 4.5 Ga image has no green; deserts, forests and ice sit where the overlays say they should.

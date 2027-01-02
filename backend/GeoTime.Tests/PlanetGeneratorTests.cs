@@ -13,7 +13,7 @@ public class PlanetGeneratorTests
         var result = gen.Generate(state);
 
         Assert.InRange(result.Plates.Count, 10, 16);
-        Assert.InRange(result.Hotspots.Count, 2, 5);
+        Assert.InRange(result.Hotspots.Count, 35, 45);
         Assert.Equal(42u, result.Seed);
         Assert.Equal(0.78, result.Atmosphere.N2);
     }

@@ -45,8 +45,7 @@ void main() {
 
 export const globeFragmentShader = /* glsl */ `
 uniform sampler2D uHeightMap;
-uniform sampler2D uBiomeBase;
-uniform float uBiomeBlend;
+uniform sampler2D uGround; // colour, with the share of snow or ice in alpha
 uniform vec3 uSunDirection; // unit length
 uniform float uReliefStrength;
 
@@ -109,13 +108,6 @@ vec3 reliefNormal(vec3 p, vec2 slopePerCell) {
   return normalize(p - uReliefStrength * (slope.x * east + slope.y * north));
 }
 
-vec3 landColor(float h) {
-  vec3 c = mix(vec3(0.15, 0.55, 0.15), vec3(0.40, 0.55, 0.20), smoothstep(0.0, 1800.0, h));
-  c = mix(c, vec3(0.55, 0.42, 0.25), smoothstep(1500.0, 3000.0, h));
-  c = mix(c, vec3(0.60, 0.55, 0.45), smoothstep(3000.0, 5000.0, h));
-  return mix(c, vec3(1.0), smoothstep(5000.0, 8000.0, h));
-}
-
 vec3 seaColor(float h) {
   vec3 c = mix(vec3(0.16, 0.47, 0.58), vec3(0.06, 0.27, 0.46), smoothstep(0.0, 1500.0, -h));
   return mix(c, vec3(0.04, 0.17, 0.35), smoothstep(1500.0, 6500.0, -h));
@@ -123,11 +115,24 @@ vec3 seaColor(float h) {
 
 vec3 toLinear(vec3 srgb) { return pow(srgb, vec3(2.2)); }
 
+/** Ground colour blended smoothly (cubic B-spline), so no cell borders show up close. */
+vec4 groundAt(vec2 uv) {
+  float size = float(textureSize(uGround, 0).x);
+  vec2 st = uv * size - 0.5;
+  vec2 cell = floor(st), f = st - cell, f2 = f * f, f3 = f2 * f;
+  vec2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0, w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+  vec2 w3 = f3 / 6.0, near = w0 + w1, far = 1.0 - near;
+  // Two linear taps per axis do the work of four.
+  vec2 a = (cell - 0.5 + w1 / near) / size, b = (cell + 1.5 + w3 / far) / size;
+  return near.y * (near.x * texture2D(uGround, vec2(a.x, a.y)) + far.x * texture2D(uGround, vec2(b.x, a.y)))
+       + far.y * (near.x * texture2D(uGround, vec2(a.x, b.y)) + far.x * texture2D(uGround, vec2(b.x, b.y)));
+}
+
 void main() {
   vec3 p = normalize(vDirection);
   vec2 uv = vec2(atan(p.z, p.x) / (2.0 * PI) + 0.5, asin(clamp(p.y, -1.0, 1.0)) / PI + 0.5);
-  vec3 ground = terrain(uv);
-  float h = ground.x;
+  vec3 relief = terrain(uv);
+  float h = relief.x;
 
   // Anti-aliased coastline.
   float edge = max(fwidth(h) * 0.7, 1e-3);
@@ -138,15 +143,16 @@ void main() {
   float daylight = smoothstep(-0.05, 0.15, sunHeight);
   const float AMBIENT = 0.05;
 
-  vec4 biome = texture2D(uBiomeBase, uv);
-  vec3 landAlbedo = toLinear(mix(landColor(h), biome.rgb, uBiomeBlend * biome.a));
-  float landLight = max(dot(reliefNormal(p, ground.yz), uSunDirection), 0.0) * daylight;
+  vec4 ground = groundAt(uv);
+  const vec3 SNOW = vec3(0.86, 0.89, 0.93), SEA_ICE = vec3(0.74, 0.80, 0.86);
+  vec3 landAlbedo = mix(toLinear(ground.rgb), SNOW, ground.a);
+  float landLight = max(dot(reliefNormal(p, relief.yz), uSunDirection), 0.0) * daylight;
   vec3 landLit = landAlbedo * (AMBIENT + landLight);
 
   vec3 toCamera = normalize(cameraPosition - p);
   vec3 halfway = normalize(toCamera + uSunDirection);
-  float glint = pow(max(dot(p, halfway), 0.0), 220.0) * daylight;
-  vec3 seaLit = toLinear(seaColor(h)) * (AMBIENT + max(sunHeight, 0.0)) + vec3(0.25, 0.24, 0.21) * glint;
+  float glint = pow(max(dot(p, halfway), 0.0), 220.0) * daylight * (1.0 - ground.a);
+  vec3 seaLit = mix(toLinear(seaColor(h)), SEA_ICE, ground.a) * (AMBIENT + max(sunHeight, 0.0)) + vec3(0.25, 0.24, 0.21) * glint;
 
   gl_FragColor = vec4(mix(seaLit, landLit, land), 1.0);
   #include <tonemapping_fragment>

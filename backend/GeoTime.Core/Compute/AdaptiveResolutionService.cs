@@ -61,35 +61,35 @@ public static class AdaptiveResolutionService
     /// <returns>New array of length fullSize × fullSize.</returns>
     public static float[] Upsample(float[] coarse, int coarseSize, int fullSize)
     {
+        // Cubic B-splines: unlike straight-line blending they leave no creases along cell borders,
+        // and they never overshoot, so rainfall stays positive.
         var full = new float[fullSize * fullSize];
-        var ratio = (float)coarseSize / fullSize;
-
-        Parallel.For(0, fullSize, fr =>
+        var rows = new float[coarseSize * fullSize]; // stretched east-west only
+        var taps = new (int cell, float w0, float w1, float w2, float w3)[fullSize];
+        for (var i = 0; i < fullSize; i++)
         {
-            for (var fc = 0; fc < fullSize; fc++)
+            var at = (i + 0.5f) * coarseSize / fullSize - 0.5f; // align cell centres
+            var cell = (int)MathF.Floor(at);
+            float t = at - cell, u = 1 - t;
+            taps[i] = (cell, u * u * u / 6, (3 * t * t * t - 6 * t * t + 4) / 6,
+                (3 * u * u * u - 6 * u * u + 4) / 6, t * t * t / 6);
+        }
+        Parallel.For(0, coarseSize, r =>
+        {
+            int Col(int c) => r * coarseSize + (c + coarseSize) % coarseSize; // longitude wraps
+            for (var c = 0; c < fullSize; c++)
             {
-                // Align cell centres; longitude wraps, latitude clamps at the poles.
-                var cx = (fc + 0.5f) * ratio - 0.5f;
-                var cy = Math.Clamp((fr + 0.5f) * ratio - 0.5f, 0, coarseSize - 1);
-                var cx0 = (int)MathF.Floor(cx);
-                var cy0 = (int)cy;
-                var cx1 = (cx0 + 1) % coarseSize;
-                var cy1 = Math.Min(cy0 + 1, coarseSize - 1);
-                var tx = cx - cx0;
-                var ty = cy - cy0;
-                cx0 = (cx0 + coarseSize) % coarseSize;
-
-                var v00 = coarse[cy0 * coarseSize + cx0];
-                var v10 = coarse[cy0 * coarseSize + cx1];
-                var v01 = coarse[cy1 * coarseSize + cx0];
-                var v11 = coarse[cy1 * coarseSize + cx1];
-
-                full[fr * fullSize + fc] =
-                    v00 * (1 - tx) * (1 - ty) +
-                    v10 * tx       * (1 - ty) +
-                    v01 * (1 - tx) * ty       +
-                    v11 * tx       * ty;
+                var (k, w0, w1, w2, w3) = taps[c];
+                rows[r * fullSize + c] = coarse[Col(k - 1)] * w0 + coarse[Col(k)] * w1 + coarse[Col(k + 1)] * w2 + coarse[Col(k + 2)] * w3;
             }
+        });
+        Parallel.For(0, fullSize, r =>
+        {
+            var (k, w0, w1, w2, w3) = taps[r];
+            int Row(int row) => Math.Clamp(row, 0, coarseSize - 1) * fullSize;
+            int a = Row(k - 1), b = Row(k), d = Row(k + 1), e = Row(k + 2);
+            for (var c = 0; c < fullSize; c++)
+                full[r * fullSize + c] = rows[a + c] * w0 + rows[b + c] * w1 + rows[d + c] * w2 + rows[e + c] * w3;
         });
 
         return full;

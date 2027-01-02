@@ -427,7 +427,7 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<GeoTime.A
     }
 
     [Fact]
-    public async Task GetStateBundleBinary_ReturnsThreeFloatArraysInOrder()
+    public async Task GetStateBundleBinary_ReturnsMapsInOrder()
     {
         await _client.PostAsJsonAsync("/api/planet/generate", new { seed = 42u });
 
@@ -446,7 +446,7 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<GeoTime.A
 
         var cc = heightJson.Length;
         var floatBytes = cc * sizeof(float);
-        Assert.Equal(floatBytes * 3, bytes.Length);
+        Assert.Equal(GeoTime.Api.StateBundle.ByteLength(cc), bytes.Length);
 
         // Decode each sub-array
         var heightOut = new float[cc];
@@ -460,6 +460,12 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<GeoTime.A
         Assert.Equal(heightJson, heightOut);
         Assert.Equal(tempJson,   tempOut);
         Assert.Equal(precipJson, precipOut);
+
+        var biomass = await _client.GetFromJsonAsync<float[]>("/api/state/biomassmap");
+        for (var i = 0; i < cc; i += 97)
+            Assert.Equal(biomass![i] / 40 * 255, bytes[floatBytes * 3 + i], 0.51f);
+        var air = await _client.GetFromJsonAsync<JsonElement>("/api/state/atmosphere");
+        Assert.Equal(air.GetProperty("o2").GetSingle(), BitConverter.ToSingle(bytes, bytes.Length - 4));
     }
 
     [Fact]
@@ -471,7 +477,7 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<GeoTime.A
 
         // GeoTime uses a 512×512 grid (GridConstants.CELL_COUNT = 262_144)
         const int cc = GeoTime.Core.Models.GridConstants.CELL_COUNT;
-        Assert.Equal(cc * sizeof(float) * 3, bytes.Length);
+        Assert.Equal(cc * 16 + 4, bytes.Length);
     }
 
     // ── Compute Info Endpoint (Rec 5-6) ──────────────────────────────────────

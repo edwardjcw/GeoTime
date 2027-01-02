@@ -384,6 +384,10 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
             UpdateUpliftBelts(state, boundaries);
             UpdateArcBelts(state, boundaries);
 
+            var plumeTime = Stopwatch.StartNew();
+            EruptPlumes(state, t, dt);
+            timings.VolcanismMs += plumeTime.Elapsed.TotalMilliseconds;
+
             Report("tectonic:boundaries");
             Report("tectonic:dynamics");
             _accumulator += dt;
@@ -404,6 +408,17 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
             dirty[i] = MathF.Abs(heightMap[i] - prevHeight[i]) > DirtyThreshold;
 
         return all;
+    }
+
+    /// <summary>Build the volcanoes above every plume. Old plumes die out and new ones rise elsewhere.</summary>
+    private void EruptPlumes(SimulationState state, double timeMa, double deltaMa)
+    {
+        var drift = new VolcanismEngine.PlateDrift(_plates, _pendingAngles, GetPlateMobilityFactor(timeMa));
+        for (var i = 0; i < _hotspots.Count; i++)
+        {
+            if (_rng.Next() < 1 - Math.Exp(-deltaMa / VolcanismEngine.PlumeLifeMa)) _hotspots[i] = PlanetGenerator.NewHotspot(_rng);
+            VolcanismEngine.BuildChain(_hotspots[i], timeMa, deltaMa, state, Stratigraphy, drift);
+        }
     }
 
     /// <summary>Number of steps needed to keep the fastest plate under <see cref="MAX_CELLS_PER_STEP"/>.</summary>

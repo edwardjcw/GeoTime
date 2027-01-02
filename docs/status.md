@@ -1,5 +1,56 @@
 # GeoTime — docs/status.md
 
+## Visual Realism R4: Climate Colours, and Volcanic Islands (2027-01-01)
+
+Land now takes its colour from the simulated climate, rock, soil, plants and ice, and mantle plumes build island chains. Images: [`images/r4-eras.png`](images/r4-eras.png) (three planets, 3 Ga ago to today) and [`images/plume-islands.png`](images/plume-islands.png).
+
+### Why small islands were missing
+
+A planet had 2 to 5 hotspots that never died, and each put its lava into a single cell. That made lone spikes instead of chains.
+
+### Changed behaviour
+
+- **Plumes** (`VolcanismEngine.BuildChain`, `PlanetGenerator.NewHotspot`): about 40 at a time, which follows from the 2 TW or so that plumes carry; King and Adam (2014) list 54 on Earth. Most are weak. Each lasts 100 Ma on average, and then a new one rises elsewhere.
+- **Plume lava**: 0.16 km³ a year at most (White, 1993), 0.04 on average, over a patch of fixed width along the track of the moving plate, so neither cell size nor step length changes the chain. Plumes erupt once per step. Under thick continents little melts. New volcanoes stand high and then sink as the plate yields, which drowns old islands.
+- **Lava weighs what basalt weighs** (`VolcanismEngine.BasaltLift`): the crust map counts in granite-like crust, so lava (2.95 t/m³) adds 0.58 km of it per km. Lava plateaus therefore sink at trenches until they are 29 km thick; Cloos (1993) found about 30 km. Counted as granite they never sank, filled the oceans and flooded the continents.
+- **Plants** (`VegetationEngine.StandingBiomass`): mass follows from temperature, rain, soil depth and oxygen. Plants grow on the full grid instead of the 128 climate grid. The regrowth rate is gone: forests regrow within centuries, far inside one step.
+- **Green land starts when the air allows it, not on a date.** Roots fail below 2% oxygen and breathe freely from 6%; barley roots behave that way. The plan said 470 Ma ago, which is Earth's history. These planets pass 5% about 2 Ga ago. How long life needs to invent land plants is not modelled.
+- **Climate maps** are stretched to the full grid with cubic splines, which leave no creases.
+- **State bundle**: after the three float maps come four byte maps (plants, land ice, rock type, soil) and the oxygen share; see `StateBundle.cs`. It grew from 3 MB to 4 MB.
+- **Colours** (`ground-colors.ts`): blended without classes. Soil turns from grey to rust once the air holds oxygen. Snow and sea ice use the temperature range that the climate engine uses for reflected sunlight.
+- The hazy early sky of the plan is left out: the simulated air never holds enough methane to make haze.
+
+### Result (512 grid, seeds 42 / 7 / 1234)
+
+| | 3 Ga ago | 2 Ga ago | 1 Ga ago | Today | Today, last commit |
+|---|---|---|---|---|---|
+| Land, % of the planet | 42 / 35 / 42 | 40 / 38 / 40 | 36 / 39 / 36 | 31 / 34 / 36 | 40 / 38 / 40 |
+| Land over 500 km from the sea, % of land | 46 / 45 / 50 | 23 / 40 / 42 | 9 / 30 / 19 | 6 / 13 / 20 | 35 / 30 / 40 |
+| Islands under 100,000 km² | 42 / 119 / 73 | 49 / 72 / 42 | 83 / 42 / 82 | 91 / 67 / 73 | 19 / 33 / 33 |
+| Oxygen, % of the air | 0 | 5.6 | 20 | 28 | |
+| Land with plants, % | 0 | 87 / 87 / 83 | 87 / 86 / 86 | 88 / 84 / 83 | |
+| Land with forest, % | 0 | 15 / 14 / 12 | 45 / 33 / 34 | 52 / 39 / 36 | |
+
+A step on the 512 grid takes 168 ms on average, against 159 ms before.
+
+### Proof
+
+All on the final code: backend 610/610 on the CPU and 610/610 with `GEOTIME_COMPUTE=auto`, Vitest 511/511, type check and build clean, Playwright 116/116. Three full histories (4.5 Ga, 512 grid) gave the table above.
+
+Two existing tests changed. The crust balance test uses 4 Ma steps instead of 10, because long steps make too much crust on its 96 grid; its limits are the same. The onset test judges only land that belongs to a terrane, since a plume volcano may sit on a plate border.
+
+### Risks and open points
+
+- **Continents today are flooded more than before.** Crust above -500 m covers 45 to 49% of the planet, but only 31 to 36% is dry land; most of the rest is shallow inland sea. Giving lava its real density removed part of this, not all. The cause of the rest is not found yet.
+- Plumes still add crust. On a 96 grid, 2 Ga of history ends with 1.00 and 1.16 times the starting crust (seeds 42 and 7), against 0.83 and 0.84 without plumes.
+- Land is mostly the same brightness before oxygen rises.
+- Plants do not yet slow erosion.
+- Sea colour, sky and clouds are still the old ones (R5).
+
+### Unreal impact
+
+Unreal does not read the state bundle, so nothing breaks there. It receives the new terrain and biomass maps, but not the new colours.
+
 ## Whole Continents and First-Person View (2027-01-01)
 
 Two faults found after R3 are fixed. Where this section disagrees with R3 below, this one is right. Before and after: [`images/whole-continents.png`](images/whole-continents.png). First-person view: [`images/first-person.png`](images/first-person.png).
@@ -48,7 +99,6 @@ New tests: plates stay rigid over 1,500 moves, plates that move together never p
 
 - Three test planets on one grid. At 128 and 256 cells, results are similar but not equal: plates move in steps of whole cells.
 - Step size still has some effect on a coarse grid (128, seed 7, 3.8 to 1 Ga ago): crust grows 14% with 20 Ma ticks and shrinks 7% with 5 Ma ticks. Part of that is chance, since the histories diverge. Not measured at 512.
-- Small islands are now rare. Hotspot chains in particular hardly show; not investigated.
 - Sutures never regain strength with age.
 - Close up, first-person terrain is large flat triangles under a black sky (R5).
 

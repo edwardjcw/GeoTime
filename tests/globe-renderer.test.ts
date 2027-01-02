@@ -19,6 +19,7 @@ vi.mock('three', async (importActual) => {
 
 const { GlobeRenderer } = await import('../src/render/globe-renderer');
 const { displacementGlsl } = await import('../src/render/shaders/globe');
+const { groundColors } = await import('../src/render/ground-colors');
 
 const GRID = 4;
 const heights = (value: number) => new Float32Array(GRID * GRID).fill(value);
@@ -64,12 +65,22 @@ describe('GlobeRenderer', () => {
     expect(normal.array).toEqual(position.array);
   });
 
-  it('colours sea cells too, so coasts do not blend towards black', () => {
+  it('draws the ground colours and releases the old ones', () => {
     const n = GRID * GRID;
-    globe.updateBiomeBaseMap(new Float32Array(n).fill(25), new Float32Array(n).fill(2000), GRID);
+    const ground = {
+      heightMap: heights(100),
+      temperatureMap: new Float32Array(n).fill(25), precipitationMap: new Float32Array(n).fill(2000),
+      biomass: new Uint8Array(n).fill(255), landIce: new Uint8Array(n), rockType: new Uint8Array(n),
+      soil: new Uint8Array(n).fill(255), oxygen: 0.2,
+    };
     const terrain = meshes(globe)[0].material as THREE.ShaderMaterial;
-    const { data } = (terrain.uniforms.uBiomeBase.value as THREE.DataTexture).image;
-    for (let i = 0; i < n; i++) expect(data![i * 4 + 3]).toBeGreaterThan(0);
+    const old = terrain.uniforms.uGround.value as THREE.DataTexture;
+    const disposed = vi.fn();
+    old.addEventListener('dispose', disposed);
+    globe.updateGround(ground, GRID);
+    expect(disposed).toHaveBeenCalled();
+    const { data } = (terrain.uniforms.uGround.value as THREE.DataTexture).image;
+    expect([...data!.slice(0, 4)]).toEqual([...groundColors(ground, GRID).slice(0, 4)]);
   });
 
   it('places the camera above a given point, looking at the globe', () => {

@@ -136,17 +136,12 @@ async function refreshLabels(replaced = false): Promise<void> {
   }
 }
 
-/** Upload a height/temperature/precipitation bundle to the terrain. */
+/** Show a state bundle as terrain. */
 function showStateBundle(bundle: api.StateBundle): void {
   lastStateBundle = bundle;
   renderer.updateHeightMap(bundle.heightMap, GRID_SIZE);
-  // Biome-influenced base texture for the default (non-overlay) view. Overlays are
-  // translucent and can be switched off at any time, so keep it current under them.
-  renderer.updateBiomeBaseMap(
-    bundle.temperatureMap,
-    bundle.precipitationMap,
-    GRID_SIZE,
-  );
+  // Overlays are translucent and can be switched off at any time, so keep this current under them.
+  renderer.updateGround(bundle, GRID_SIZE);
 }
 
 async function showPlateMaps(isCurrent: () => boolean, signal?: AbortSignal): Promise<void> {
@@ -653,7 +648,7 @@ async function refreshEventLayerTypes(): Promise<void> {
 
 /** Data overlays that colour a single scalar field. */
 const SCALAR_LAYERS: Record<string, {
-  cached?: keyof api.StateBundle;
+  cached?: 'heightMap' | 'temperatureMap' | 'precipitationMap';
   fetchMap: (signal?: AbortSignal) => Promise<Float32Array>;
   toRgba: (data: Float32Array) => Uint8Array;
 }> = {

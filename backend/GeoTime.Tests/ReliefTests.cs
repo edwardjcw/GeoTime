@@ -243,13 +243,14 @@ public class ReliefTests
             double Crust() => Enumerable.Range(0, state.CellCount)
                 .Sum(i => GridGeometry.RowWeight(i / Gs, Gs) * (state.CrustThicknessMap[i] - 7));
             var before = Crust();
-            for (var t = -2000; t < 0; t += 10)
+            const int Step = 4; // longer steps make too much crust on so coarse a grid
+            for (var t = -2000; t < 0; t += Step)
             {
-                tectonic.Tick(t, 10);
-                surface.Tick(t, 10);
+                tectonic.Tick(t, Step);
+                surface.Tick(t, Step);
             }
             var ages = Enumerable.Range(0, state.CellCount).Where(i => state.CrustThicknessMap[i] < 10)
-                .Select(i => -10 - state.RockAgeMap[i]).Order().ToList();
+                .Select(i => -4 - state.RockAgeMap[i]).Order().ToList();
             return (crust: Crust() / before, age: ages[ages.Count / 2]);
         }).ToList();
 
@@ -408,5 +409,56 @@ public class ReliefTests
         foreach (var side in new[] { true, false })
             Assert.Equal(1, Shape([.. Enumerable.Range(0, state.CellCount)
                 .Select(i => state.PlateMap[i] == 1 && half.Contains(i) == side ? 30f : 7f)], gs).pieces);
+    }
+
+    [Theory]
+    [InlineData(128)]
+    [InlineData(256)]
+    public void PlumesBuildTheSameVolcanoOnAnyGridAndRaiseIslandsFromTheDeepSea(int gs)
+    {
+        var (state, strat) = Land(gs, (_, _) => -5000);
+        var before = Enumerable.Range(0, state.CellCount).Sum(i => GridGeometry.CellAreaKm2(i, gs) * (double)state.CrustThicknessMap[i]);
+        VolcanismEngine.BuildVolcano(new HotspotInfo { Lat = 20, Lon = -155, Strength = 1 }, -1, 0.1, state, strat);
+        var built = Enumerable.Range(0, state.CellCount).Sum(i => GridGeometry.CellAreaKm2(i, gs) * (double)state.CrustThicknessMap[i]) - before;
+        Assert.InRange(built / VolcanismEngine.BasaltLift, 15_000, 16_200); // 0.16 km³ a year
+
+        for (var t = 1; t < 30; t++) VolcanismEngine.BuildVolcano(new HotspotInfo { Lat = 20, Lon = -155, Strength = 1 }, t * 0.1, 0.1, state, strat);
+        // A large cell shows the average of a cone and the deep floor around it.
+        Assert.InRange(state.HeightMap.Max(), gs < 200 ? -3000 : 500, 5000);
+    }
+
+    [Fact]
+    public void AMovingPlateCarriesAChainAwayAndStepLengthDoesNotMatter()
+    {
+        const int Gs = 256;
+        var plates = new[] { new PlateInfo { AngularVelocity = new AngularVelocity { Lat = 90, Rate = 1 } } };
+        float[] Chain(int steps)
+        {
+            var (state, strat) = Land(Gs, (_, _) => -5000);
+            for (var s = 1; s <= steps; s++) // cells stay put, so the plate's whole turn is pending
+                VolcanismEngine.BuildChain(new HotspotInfo { Strength = 1 }, -1, 10.0 / steps, state, strat,
+                    new VolcanismEngine.PlateDrift(plates, [s * 10.0 / steps * Math.PI / 180], 1));
+            return state.CrustThicknessMap;
+        }
+        float[] one = Chain(1), many = Chain(10);
+        float[] lava = one.Select(c => (float)((c - 7) / VolcanismEngine.BasaltLift)).ToArray();
+        var thick = lava.Select((c, i) => (c, lon: GridGeometry.CellToLatLon(i, Gs).lon)).Where(x => x.c > 5).ToList();
+        Assert.InRange(thick.Max(x => x.lon) - thick.Min(x => x.lon), 8, 13);
+        Assert.InRange(thick.Min(x => x.lon), -11.5, -8); // the plate went east, so its old rock maps to the west
+        Assert.InRange(lava.Max(), 6, 10); // 160,000 km³/Ma along 111 km of track, averaged over cells
+        Assert.All(one.Zip(many), x => Assert.InRange(x.First - x.Second, -1.5f, 1.5f));
+    }
+
+    [Fact]
+    public void PlumesHardlyMeltThroughThickContinents()
+    {
+        double Built(float crust)
+        {
+            var (state, strat) = Land(128, (_, _) => 0);
+            Array.Fill(state.CrustThicknessMap, crust);
+            VolcanismEngine.BuildVolcano(new HotspotInfo { Lat = 0, Lon = 0, Strength = 1 }, -1, 0.1, state, strat);
+            return state.CrustThicknessMap.Max() - crust;
+        }
+        Assert.InRange(Built(35) / Built(7), 0.05, 0.3);
     }
 }

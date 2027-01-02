@@ -102,7 +102,6 @@ public sealed class SimulationOrchestrator : IDisposable
     // time would blur them and restart the engines before they were ever due to run.
     private SimulationState? _coarseState;
     private AtmosphereEngine? _coarseAtmosphere;
-    private VegetationEngine? _coarseVegetation;
     private double _coarsePendingMa;
 
     /// <summary>S6/P1-2: Run feature detection only every N ticks to reduce overhead (~500 ms/run at 512²).</summary>
@@ -167,7 +166,7 @@ public sealed class SimulationOrchestrator : IDisposable
         _crossSection.Initialize(State, _tectonic.Stratigraphy);
 
         _vegetation = new VegetationEngine(Bus, EventLog, seed, _gridSize, 1.0);
-        _vegetation.Initialize(State);
+        _vegetation.Initialize(State, _tectonic.GetAtmosphere());
 
         _biomatter = new BiomatterEngine(Bus, EventLog, seed, _gridSize, 1.0);
         _biomatter.Initialize(State, result.Atmosphere, _tectonic.Stratigraphy);
@@ -373,8 +372,9 @@ public sealed class SimulationOrchestrator : IDisposable
     }
 
     /// <summary>
-    /// Strategy D: atmosphere and vegetation on a 128×128 grid. The coarse maps are the
-    /// authoritative climate; the full-size ones are redrawn from them after each climate step.
+    /// Strategy D: atmosphere on a 128×128 grid. The coarse maps are the authoritative climate; the
+    /// full-size ones are redrawn from them after each climate step. Plants grow on the full grid, so
+    /// that they follow coasts and mountains, and the coarse climate sees their average.
     /// </summary>
     private void RunCoarseClimate(double deltaMa, SimulationTickStats stats)
     {
@@ -397,17 +397,18 @@ public sealed class SimulationOrchestrator : IDisposable
         stats.AdaptiveDownsampleMs = sw.ElapsedMilliseconds;
 
         stats.AtmosphereMs = RunEngine("atmosphere", stats, () => _coarseAtmosphere!.Tick(Clock.T, due));
-        stats.VegetationMs = RunEngine("vegetation", stats, () => _coarseVegetation!.Tick(Clock.T, due));
 
         sw.Restart();
         AdaptiveResolutionService.UpsampleInto(cs.PrecipitationMap, Coarse, State.PrecipitationMap, full);
-        AdaptiveResolutionService.UpsampleInto(cs.BiomassMap,       Coarse, State.BiomassMap,       full);
         AdaptiveResolutionService.UpsampleInto(cs.WindUMap,         Coarse, State.WindUMap,         full);
         AdaptiveResolutionService.UpsampleInto(cs.WindVMap,         Coarse, State.WindVMap,         full);
         AdaptiveResolutionService.UpsampleInto(cs.CloudCoverMap,    Coarse, State.CloudCoverMap,    full);
         AdaptiveResolutionService.UpsampleNearestInto(cs.CloudTypeMap, Coarse, State.CloudTypeMap,  full);
         UpsampleTemperature(cs, Coarse, full);
         stats.AdaptiveUpsampleMs = sw.ElapsedMilliseconds;
+
+        stats.VegetationMs = RunEngine("vegetation", stats, () => _vegetation!.Tick(Clock.T, due));
+        CopyInto(AdaptiveResolutionService.Downsample(State.BiomassMap, full, Coarse), cs.BiomassMap);
     }
 
     private void CreateCoarseClimate()
@@ -419,9 +420,7 @@ public sealed class SimulationOrchestrator : IDisposable
         CopyInto(AdaptiveResolutionService.Downsample(State.BiomassMap,       _gridSize, Coarse), cs.BiomassMap);
         _coarseState = cs;
         _coarseAtmosphere = new AtmosphereEngine(Bus, EventLog, _currentSeed, Coarse, ClimateStepMa);
-        _coarseVegetation = new VegetationEngine(Bus, EventLog, _currentSeed, Coarse, ClimateStepMa);
         _coarseAtmosphere.Initialize(cs, _tectonic!.GetAtmosphere());
-        _coarseVegetation.Initialize(cs);
     }
 
     /// <summary>
@@ -466,6 +465,9 @@ public sealed class SimulationOrchestrator : IDisposable
 
     /// <summary>Get atmosphere info.</summary>
     public AtmosphericComposition? GetAtmosphere() => _tectonic?.GetAtmosphere();
+
+    /// <summary>Thickness (m) of the ice on land, or null before a planet exists.</summary>
+    public float[]? GetIceThickness() => _surface?.GetGlacialEngine().IceThickness;
 
     /// <summary>Get the current feature registry.</summary>
     public FeatureRegistry GetFeatureRegistry() => State.FeatureRegistry;
@@ -695,7 +697,7 @@ public sealed class SimulationOrchestrator : IDisposable
         if (_coarseState == null) return;
         WriteMaps(w, _coarseState);
         WriteTickState(w, _coarseAtmosphere!.CaptureTickState());
-        WriteTickState(w, _coarseVegetation!.CaptureTickState());
+        WriteTickState(w, []); // held the coarse vegetation, which older snapshots still have
     }
 
     private static void WriteTickState(BinaryWriter w, double[] state)
@@ -777,7 +779,6 @@ public sealed class SimulationOrchestrator : IDisposable
             CreateCoarseClimate();
             CopyMaps(coarse, _coarseState!);
             _coarseAtmosphere!.RestoreTickState(coarseTicks[0]);
-            _coarseVegetation!.RestoreTickState(coarseTicks[1]);
         }
         finally
         {

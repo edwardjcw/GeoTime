@@ -476,19 +476,24 @@ public sealed class PlanetGenerator(uint seed)
         return false;
     }
 
+    /// <summary>
+    /// Mantle plumes. Together they carry some 2 TW of heat, which makes about 40 of average size; King
+    /// and Adam (2014) list 54 on Earth.
+    /// </summary>
     private static List<HotspotInfo> GenerateHotspots(Xoshiro256ss rng)
     {
-        var count = rng.NextInt(2, 5);
+        var count = rng.NextInt(35, 45);
         var hotspots = new List<HotspotInfo>();
         for (var i = 0; i < count; i++)
-        {
-            hotspots.Add(new HotspotInfo
-            {
-                Lat = Math.Asin(rng.NextFloat(-1, 1)) / DEG2RAD,
-                Lon = rng.NextFloat(-180, 180),
-                Strength = rng.NextFloat(0.5, 1),
-            });
-        }
+            hotspots.Add(NewHotspot(rng));
         return hotspots;
     }
+
+    /// <summary>A plume anywhere below the planet. Most are weak: strengths spread evenly over their logarithm.</summary>
+    internal static HotspotInfo NewHotspot(Xoshiro256ss rng) => new()
+    {
+        Lat = Math.Asin(rng.NextFloat(-1, 1)) / DEG2RAD,
+        Lon = rng.NextFloat(-180, 180),
+        Strength = Math.Pow(0.02, rng.Next()),
+    };
 }

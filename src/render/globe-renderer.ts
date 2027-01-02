@@ -4,6 +4,8 @@
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import type { StateBundle } from '../api/backend-client';
+import { groundColors } from './ground-colors';
 import { createIcosphere, icosphereRadius } from './icosphere';
 import { displacementGlsl, globeFragmentShader, globeVertexShader } from './shaders/globe';
 
@@ -200,7 +202,7 @@ export class GlobeRenderer {
   private eventLayerMaterial: THREE.ShaderMaterial | null = null;
   private eventLayerTexture: THREE.DataTexture | null = null;
 
-  private biomeBaseTexture: THREE.DataTexture | null = null;
+  private groundTexture: THREE.DataTexture;
 
   private triangleCount: number;
   private _isFirstPerson = false;
@@ -281,17 +283,15 @@ export class GlobeRenderer {
 
     this.heightUniform = { value: this.heightTexture };
 
-    // ── Biome base texture (1×1 transparent placeholder) ──────────────────
-    this.biomeBaseTexture = new THREE.DataTexture(
-      new Uint8Array([0, 0, 0, 0]),
+    // ── Ground colours (1×1 placeholder, replaced by updateGround) ────────
+    this.groundTexture = new THREE.DataTexture(
+      new Uint8Array([120, 110, 95, 0]),
       1,
       1,
       THREE.RGBAFormat,
       THREE.UnsignedByteType,
     );
-    this.biomeBaseTexture.wrapS = THREE.RepeatWrapping;
-    this.biomeBaseTexture.flipY = true;
-    this.biomeBaseTexture.needsUpdate = true;
+    this.groundTexture.needsUpdate = true;
 
     // ── Globe ShaderMaterial ──────────────────────────────────────────────
     this.globeMaterial = new THREE.ShaderMaterial({
@@ -300,8 +300,7 @@ export class GlobeRenderer {
         uDisplacementScale: { value: DISPLACEMENT_SCALE },
         uSunDirection: { value: SUN_DIRECTION },
         uReliefStrength: { value: RELIEF_STRENGTH },
-        uBiomeBase: { value: this.biomeBaseTexture },
-        uBiomeBlend: { value: 0.0 },
+        uGround: { value: this.groundTexture },
       },
       vertexShader: globeVertexShader,
       fragmentShader: globeFragmentShader,
@@ -633,52 +632,19 @@ export class GlobeRenderer {
   }
 
   /**
-   * Set a biome-influenced base texture that blends into the default terrain view.
-   * This makes the default (non-overlay) view show biome variation such as deserts,
-   * forests, tundra etc. instead of plain elevation bands.
-   * @param temperatureMap  - Float32 array of °C values.
-   * @param precipitationMap - Float32 array of mm/yr equivalent values.
-   * @param gridSize        - Width/height of the square grid.
+   * Colour the ground of the plain terrain view from climate, rock, soil, plants and ice.
+   * @param gridSize - Width/height of the square grid.
    */
-  updateBiomeBaseMap(
-    temperatureMap: Float32Array,
-    precipitationMap: Float32Array,
-    gridSize: number,
-  ): void {
-    const cellCount = gridSize * gridSize;
-    const rgba = new Uint8Array(cellCount * 4);
-
-    for (let i = 0; i < cellCount; i++) {
-      // Sea cells get a colour as well, so that land does not darken where it blends at the
-      // coast. The shader decides what is sea.
-      const [r, g, b] = biomeColor(temperatureMap[i], precipitationMap[i]);
-
-      // Add snow on high peaks based on temperature (below -5°C)
-      const temp = temperatureMap[i];
-      const snowFactor = temp < -5 ? Math.min(1, (-5 - temp) / 10) : 0;
-      rgba[i * 4 + 0] = Math.round(r + (255 - r) * snowFactor);
-      rgba[i * 4 + 1] = Math.round(g + (255 - g) * snowFactor);
-      rgba[i * 4 + 2] = Math.round(b + (255 - b) * snowFactor);
-      rgba[i * 4 + 3] = 200; // Strong blend on land
-    }
-
-    if (this.biomeBaseTexture) this.biomeBaseTexture.dispose();
-
-    this.biomeBaseTexture = new THREE.DataTexture(
-      rgba,
-      gridSize,
-      gridSize,
-      THREE.RGBAFormat,
-      THREE.UnsignedByteType,
-    );
-    this.biomeBaseTexture.magFilter = THREE.LinearFilter;
-    this.biomeBaseTexture.minFilter = THREE.LinearFilter;
-    this.biomeBaseTexture.wrapS = THREE.RepeatWrapping;
-    this.biomeBaseTexture.flipY = true;
-    this.biomeBaseTexture.needsUpdate = true;
-
-    this.globeMaterial.uniforms.uBiomeBase.value = this.biomeBaseTexture;
-    this.globeMaterial.uniforms.uBiomeBlend.value = 0.75; // 75% biome blend on land
+  updateGround(state: StateBundle, gridSize: number): void {
+    this.groundTexture.dispose();
+    this.groundTexture = new THREE.DataTexture(
+      groundColors(state, gridSize), gridSize, gridSize, THREE.RGBAFormat, THREE.UnsignedByteType);
+    this.groundTexture.magFilter = THREE.LinearFilter;
+    this.groundTexture.minFilter = THREE.LinearFilter;
+    this.groundTexture.wrapS = THREE.RepeatWrapping;
+    this.groundTexture.flipY = true;
+    this.groundTexture.needsUpdate = true;
+    this.globeMaterial.uniforms.uGround.value = this.groundTexture;
   }
 
   /** Show or hide the plate overlay. */
@@ -838,7 +804,7 @@ export class GlobeRenderer {
     this.biomeMaterial?.dispose();
     this.eventLayerTexture?.dispose();
     this.eventLayerMaterial?.dispose();
-    this.biomeBaseTexture?.dispose();
+    this.groundTexture.dispose();
     this.scene.clear();
 
     if (this._windCanvas) {

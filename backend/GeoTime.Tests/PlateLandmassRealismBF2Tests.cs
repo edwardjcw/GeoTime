@@ -137,8 +137,11 @@ public class PlateLandmassRealismBF2Tests
         var postComponents = FindLandComponentCells(sim.State);
         Assert.NotEmpty(postComponents);
 
-        foreach (var component in postComponents)
+        foreach (var land in postComponents)
         {
+            // Volcanoes that a plume raised from the sea floor belong to no terrane, and may sit on a
+            // plate border as Iceland does.
+            var component = land.Where(i => sim.State.TerraneMap[i] != 0).ToList();
             if (component.Count < 4) continue; // ignore tiny coastal flecks
             var dominant = DominantPlateFraction(component, sim.State.PlateMap);
             Assert.True(
