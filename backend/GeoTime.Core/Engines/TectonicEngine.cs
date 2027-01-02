@@ -176,13 +176,24 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     /// <summary>Half-width (km, one standard deviation) of the belt in which an arc's magma rises.</summary>
     private const double ARC_BELT_SIGMA_KM = 50;
 
+    /// <summary>Melt rises where the slab passes about 100 km depth, this far (km) in from the trench.</summary>
+    private const double ARC_TRENCH_GAP_KM = 170;
+
     /// <summary>
     /// New crust (km³ per km of trench per Ma) from melting above a sinking plate, per °/Ma of
     /// closing speed. Earth's arcs make about 3 km³ a year along some 40,000 km of trench at
-    /// a mean 0.6°/Ma, while the sinking plate grinds some 1.4 km³ a year off the edge above it (Stern and
-    /// Scholl, 2010; Clift and others, 2009). This is the net gain; subducted sediment is separate.
+    /// a mean 0.6°/Ma (Stern and Scholl, 2010; Clift and others, 2009).
     /// </summary>
-    private const double ARC_PRODUCTION_KM2_PER_MA = 67;
+    private const double ARC_PRODUCTION_KM2_PER_MA = 125;
+
+    /// <summary>
+    /// Crust that the sinking plate grinds off the edge above it, in the same units: 1.7 km³ a year
+    /// on Earth (Stern, 2011). Subducted sediment is separate.
+    /// </summary>
+    internal const double TRENCH_EROSION_KM2_PER_MA = 71;
+
+    /// <summary>An edge of sea floor thinner than this (km) is gone.</summary>
+    private const float WORN_THROUGH_KM = 1;
 
     /// <summary>Longest plate step in cells; longer ticks are split so collisions are not jumped over.</summary>
     private const double MAX_CELLS_PER_STEP = 4;
@@ -312,6 +323,9 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     {
         if (IsContinental(state, b.CellIndex)) return false;
         if (b.NeighborIndex < 0 || IsContinental(state, b.NeighborIndex)) return true;
+        // Thinned margins and arcs are made of old rock too, but they are too light to sink.
+        var buoyant = state.CrustThicknessMap[b.CellIndex] >= PlateAdvector.BuoyantCrustKm;
+        if (buoyant != state.CrustThicknessMap[b.NeighborIndex] >= PlateAdvector.BuoyantCrustKm) return !buoyant;
         float mine = state.RockAgeMap[b.CellIndex], theirs = state.RockAgeMap[b.NeighborIndex];
         return mine < theirs || (mine == theirs && b.Plate1 < b.Plate2); // older floor is denser
     }
@@ -764,45 +778,7 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
         var near = new bool[state.CellCount];
         Parallel.For(0, near.Length, i =>
             near[i] = state.CrustThicknessMap[i] < 10 && timeMa - state.RockAgeMap[i] < RIFT_STRETCHING_MA);
-        // Widen north-south row by row, then along each row by the same distance in km.
-        var northKm = Math.PI * GridGeometry.EarthRadiusKm / gs;
-        var rows = (int)Math.Ceiling(RIFT_REACH_KM / northKm);
-        var wide = new bool[near.Length];
-        Parallel.For(0, gs, col =>
-        {
-            var until = -1;
-            for (var row = 0; row < gs; row++) Mark(row);
-            until = -1;
-            for (var row = gs - 1; row >= 0; row--) MarkUp(row);
-
-            void Mark(int row)
-            {
-                if (near[row * gs + col]) until = row + rows;
-                if (until >= row) wide[row * gs + col] = true;
-            }
-            void MarkUp(int row)
-            {
-                if (near[row * gs + col]) until = gs - 1 - row + rows;
-                if (until >= gs - 1 - row) wide[row * gs + col] = true;
-            }
-        });
-        Parallel.For(0, gs, row =>
-        {
-            var cols = Math.Min(gs / 2, (int)Math.Ceiling(RIFT_REACH_KM / (2 * northKm * GridGeometry.RowWeight(row, gs))));
-            int start = row * gs, left = int.MinValue / 2;
-            // Twice round, so that the reach also crosses the date line.
-            for (var k = 0; k < 2 * gs; k++)
-            {
-                if (wide[start + k % gs]) left = k;
-                near[start + k % gs] = k - left <= cols;
-            }
-            var right = int.MaxValue / 2;
-            for (var k = 2 * gs - 1; k >= 0; k--)
-            {
-                if (wide[start + k % gs]) right = k;
-                if (k < gs && right - k <= cols) near[start + k] = true;
-            }
-        });
+        GridGeometry.Widen(near, gs, RIFT_REACH_KM);
         return near;
     }
 
@@ -890,6 +866,7 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
     {
         HashSet<(int, int)>? colliding = null;
         GrowArcs(state, deltaMa);
+        ErodeTrenchEdges(state, boundaries, deltaMa, timeMa);
         foreach (var b in boundaries)
         {
             if (b.Type != BoundaryType.CONVERGENT) continue;
@@ -939,33 +916,130 @@ public sealed class TectonicEngine(EventBus bus, EventLog eventLog, uint seed, d
 
     /// <summary>
     /// Rate (km/Ma) at which melt above this step's sinking slabs thickens the crust. It rises in a
-    /// belt of fixed width, so an arc does not depend on the size of the cells it is drawn with.
+    /// belt at a fixed distance from the trench, on the upper plate only, and does not depend on the
+    /// size of the cells it is drawn with.
     /// </summary>
-    private void UpdateArcBelts(SimulationState state, List<BoundaryCell> boundaries)
+    internal void UpdateArcBelts(SimulationState state, List<BoundaryCell> boundaries)
     {
         var gs = state.GridSize;
         if (_arcGrowth.Length != state.CellCount) _arcGrowth = new float[state.CellCount];
         else Array.Clear(_arcGrowth);
-        // Melt per km of trench, over the mean width of a cell (cells are 1 to 2 rows wide).
-        var perCell = ARC_PRODUCTION_KM2_PER_MA / (1.5 * Math.PI * GridGeometry.EarthRadiusKm / gs);
-        var above = new bool[state.CellCount]; // everywhere but on the sinking edge
-        Array.Fill(above, true);
         _hasArcs = false;
+        const double ReachKm = ARC_TRENCH_GAP_KM + 2 * ARC_BELT_SIGMA_KM;
+        var northKm = Math.PI * GridGeometry.EarthRadiusKm / gs;
+        var rows = (int)Math.Ceiling(ReachKm / northKm);
+        // Distance (km) to the nearest trench of the same plate, as the square of a chord.
+        var nearest = new float[state.CellCount];
+        var speed = new float[state.CellCount];
+        Array.Fill(nearest, float.MaxValue);
+        double melt = 0; // km³/Ma
         foreach (var b in boundaries)
         {
-            if (b.Type != BoundaryType.CONVERGENT) continue;
-            if (IsSubducting(state, b)) above[b.CellIndex] = false;
-            else if (b.NeighborIndex >= 0 && !IsContinental(state, b.NeighborIndex))
+            if (!IsAboveSlab(state, b)) continue;
+            _hasArcs = true;
+            melt += ARC_PRODUCTION_KM2_PER_MA * b.RelativeSpeed * TrenchLengthKm(state, b.CellIndex);
+            int row = b.CellIndex / gs, col = b.CellIndex % gs;
+            var here = UnitVector(RowToLat(row, gs), ColToLon(col, gs));
+            for (var r = Math.Max(0, row - rows); r <= Math.Min(gs - 1, row + rows); r++)
             {
-                _arcGrowth[b.CellIndex] += (float)(perCell * b.RelativeSpeed);
-                _hasArcs = true;
+                var cols = Math.Min(gs / 2, (int)Math.Ceiling(ReachKm / (2 * northKm * GridGeometry.RowWeight(r, gs))));
+                for (var dc = -cols; dc <= cols; dc++)
+                {
+                    var i = r * gs + (col + dc + gs) % gs;
+                    if (state.PlateMap[i] != b.Plate1) continue;
+                    var apart = (float)((UnitVector(RowToLat(r, gs), ColToLon(i % gs, gs)) - here).Length * GridGeometry.EarthRadiusKm);
+                    if (apart >= nearest[i]) continue;
+                    nearest[i] = apart;
+                    speed[i] = (float)b.RelativeSpeed;
+                }
             }
         }
-        if (_hasArcs) Belt.Spread(_arcGrowth, above, gs, ARC_BELT_SIGMA_KM);
+        if (!_hasArcs) return;
+        // The trench runs along the outer side of its cell, so a cell reaches from `near` to `near` + one row.
+        Parallel.For(0, state.CellCount, i =>
+        {
+            if (nearest[i] > ReachKm) return;
+            var share = ArcShareWithin(nearest[i] + northKm) - ArcShareWithin(nearest[i]);
+            _arcGrowth[i] = (float)(speed[i] * share);
+        });
+        // Trenches bend and plates end, so share out the melt instead of trusting the profile's width.
+        double shares = 0;
+        for (var i = 0; i < _arcGrowth.Length; i++)
+            if (_arcGrowth[i] > 0) shares += _arcGrowth[i] * GridGeometry.CellAreaKm2(i, gs);
+        var scale = shares > 0 ? (float)(melt / shares) : 0;
+        Parallel.For(0, _arcGrowth.Length, i => _arcGrowth[i] *= scale);
+    }
+
+    /// <summary>Part of an arc's melt that rises within this distance (km) of the trench.</summary>
+    private static double ArcShareWithin(double km)
+    {
+        // A smooth step with the standard deviation of the belt: its slope is a parabola of half width σ√5.
+        var half = ARC_BELT_SIGMA_KM * Math.Sqrt(5);
+        var x = Math.Clamp((km - ARC_TRENCH_GAP_KM + half) / (2 * half), 0, 1);
+        return x * x * (3 - 2 * x);
+    }
+
+    /// <summary>
+    /// Length (km) of plate border along a cell. Borders on a grid are staircases, longer than the
+    /// line they stand for by 4/π on average.
+    /// </summary>
+    internal static double TrenchLengthKm(SimulationState state, int cell)
+    {
+        int gs = state.GridSize, row = cell / gs, plate = state.PlateMap[cell];
+        var northKm = Math.PI * GridGeometry.EarthRadiusKm / gs;
+        double edge = 0;
+        foreach (var n in EnumerateNeighbors(row, cell % gs, gs))
+        {
+            if (state.PlateMap[n] == plate) continue;
+            edge += n / gs == row ? northKm
+                : northKm * (GridGeometry.RowWeight(row, gs) + GridGeometry.RowWeight(n / gs, gs));
+        }
+        return edge * Math.PI / 4;
+    }
+
+    /// <summary>True for a cell on the upper plate at a trench.</summary>
+    private static bool IsAboveSlab(SimulationState state, BoundaryCell b)
+        => b.Type == BoundaryType.CONVERGENT && b.NeighborIndex >= 0
+           && !IsContinental(state, b.NeighborIndex) && !IsSubducting(state, b);
+
+    /// <summary>
+    /// The sinking plate grinds away the edge of a continent or arc above it. An edge worn too thin
+    /// to float gives way: the trench moves in, sea floor of the sinking plate takes its place, and
+    /// what was left of it is pushed under the land behind. An edge of sea floor wears right through
+    /// before it goes. This trims the continents that arcs thicken, so they do not widen for ever.
+    /// </summary>
+    internal void ErodeTrenchEdges(SimulationState state, List<BoundaryCell> boundaries, double deltaMa, double timeMa)
+    {
+        var gs = state.GridSize;
+        var crust = state.CrustThicknessMap;
+        foreach (var b in boundaries)
+        {
+            int i = b.CellIndex, n = b.NeighborIndex, plate = state.PlateMap[i];
+            if (!IsAboveSlab(state, b) || state.PlateMap[n] == plate || crust[n] >= PlateAdvector.BuoyantCrustKm) continue;
+            var floats = crust[i] >= PlateAdvector.BuoyantCrustKm;
+            var worn = TRENCH_EROSION_KM2_PER_MA * b.RelativeSpeed * deltaMa
+                * TrenchLengthKm(state, i) / GridGeometry.CellAreaKm2(i, gs);
+            crust[i] = (float)Math.Max(floats ? GAP_CRUST_KM : 0, crust[i] - worn);
+            if (crust[i] >= (floats ? PlateAdvector.BuoyantCrustKm : WORN_THROUGH_KM)) continue;
+
+            var behind = EnumerateNeighbors(i / gs, i % gs, gs)
+                .Where(k => state.PlateMap[k] == plate && crust[k] >= PlateAdvector.BuoyantCrustKm).ToList();
+            if (floats && behind.Count == 0) continue; // a lone island sinks when the plates next move
+            var left = Math.Max(0, crust[i] - GAP_CRUST_KM) * GridGeometry.RowWeight(i / gs, gs) / behind.Count;
+            foreach (var k in behind) crust[k] += (float)(left / GridGeometry.RowWeight(k / gs, gs));
+            crust[i] = GAP_CRUST_KM;
+            state.HeightMap[i] = state.HeightMap[n];
+            state.RockAgeMap[i] = state.RockAgeMap[n];
+            state.RockTypeMap[i] = state.RockTypeMap[n];
+            state.PlateMap[i] = state.PlateMap[n];
+            state.TerraneMap[i] = 0;
+            state.SutureMap[i] = 0;
+            Stratigraphy.InitializeBasement(i, true, timeMa);
+        }
     }
 
     /// <summary>Melt above sinking slabs builds new crust, replacing what subduction recycles.</summary>
-    private void GrowArcs(SimulationState state, double deltaMa)
+    internal void GrowArcs(SimulationState state, double deltaMa)
     {
         if (!_hasArcs) return;
         Parallel.For(0, state.CellCount, i =>

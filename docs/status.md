@@ -1,5 +1,41 @@
 # GeoTime — docs/status.md
 
+## Continents Keep Their Crust (2027-01-02)
+
+Follow-up to the open point of R4: why so much continent lies under shallow sea.
+
+### Cause
+
+- Arcs added crust at the very edge of the upper plate, and nothing ever wore that edge away. Continents spread to about half of the planet but stayed thin, so the sea stood over their margins.
+- Rivers could fill a sea only up to 20 m below the surface. About 4% of the planet lay at exactly that depth, and inland seas could never become land.
+
+### Changed behaviour
+
+- **Arcs** grow in a belt 170 km inland of the trench, where the slab is deep enough to melt the mantle (`TectonicEngine.UpdateArcBelts`), at 125 km²/Ma for each °/Ma of plate speed.
+- **Trenches** grind down the edge of the upper plate at 71 km²/Ma for each °/Ma (`ErodeTrenchEdges`). Published estimates put the worldwide loss to this [above 1.7 km³ a year](https://mantleplumes.awh.durham.ac.uk/SubductionErosion.html). With sediment loss, crust made and crust destroyed now roughly balance: in test runs at 2 Ga, arcs add 5 to 7 km³ a year and trenches and sediment take about the same.
+- **Trench direction** goes by buoyancy before age: crust of 15 km or more does not sink as ocean floor.
+- **Rivers** turn shallow sea into land, but only more than 300 km from water deeper than 200 m. Nearer the ocean, swell keeps the sea floor 20 m down. Without that rule rivers filled every shelf.
+
+### Result (512 grid, seeds 42 / 7 / 1234)
+
+| | Before | After |
+|---|---|---|
+| Land today, % of the planet | 31 / 34 / 36 | 33 / 38 / 35 |
+| Continental crust (above -500 m), % of the planet | 49 / 45 / 49 | 46 / 46 / 48 |
+| Share of that crust that is dry today | 63 / 77 / 74 | 72 / 83 / 71 |
+| Shelf (0 to -200 m) today, % of the planet | 10 / 8 / 10 | 7 / 6 / 8 |
+| Land over 500 km from the sea today, % of land | 4 / 11 / 18 | 7 / 25 / 9 |
+
+The gain is moderate: 71% of continental crust was dry on average, and now 75%. On the Earth it is about 70%, so what remains is no longer out of line.
+
+### Proof
+
+Backend 616/616 on the CPU, including new tests for arc position, trench wear, and river fill with and without an ocean nearby. Three full histories gave the table.
+
+### Unreal impact
+
+None beyond new terrain. The same seed gives a different planet than before.
+
 ## Visual Realism R5: Sea, Sky and Clouds (2027-01-02)
 
 The planet has air, clouds, a sea with depth and sun glitter, and stars.
@@ -69,7 +105,7 @@ Two existing tests changed. The crust balance test uses 4 Ma steps instead of 10
 
 ### Risks and open points
 
-- **Continents today are flooded more than before.** Crust above -500 m covers 45 to 49% of the planet, but only 31 to 36% is dry land; most of the rest is shallow inland sea. Giving lava its real density removed part of this, not all. The cause of the rest is not found yet.
+- Continents were flooded more than before. Fixed; see "Continents Keep Their Crust" above.
 - Plumes still add crust. On a 96 grid, 2 Ga of history ends with 1.00 and 1.16 times the starting crust (seeds 42 and 7), against 0.83 and 0.84 without plumes.
 - Land is mostly the same brightness before oxygen rises.
 - Plants do not yet slow erosion.

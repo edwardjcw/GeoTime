@@ -262,6 +262,100 @@ public class ReliefTests
         });
     }
 
+    /// <summary>Continent (plate 0, west) above sinking sea floor (plate 1) along a north-south trench.</summary>
+    private static (SimulationState state, TectonicEngine engine) Trench(int gs)
+    {
+        var state = new SimulationState(gs);
+        for (var i = 0; i < state.CellCount; i++)
+        {
+            var west = i % gs < gs / 2;
+            state.PlateMap[i] = (ushort)(west ? 0 : 1);
+            state.CrustThicknessMap[i] = west ? 30 : 7;
+            state.HeightMap[i] = west ? 400 : -4500;
+            state.RockAgeMap[i] = -100;
+        }
+        // The sea floor turns towards the continent at 1°/Ma about the pole.
+        var plates = new List<PlateInfo>
+        {
+            new() { Id = 0, Area = 0.5f, AngularVelocity = new AngularVelocity { Lat = 90, Rate = 0 } },
+            new() { Id = 1, Area = 0.5f, IsOceanic = true, AngularVelocity = new AngularVelocity { Lat = 90, Rate = -1 } },
+        };
+        var engine = new TectonicEngine(new EventBus(), new EventLog(), 1) { PlateTectonicsOnsetMa = -5000, PlateMobilityRampEndMa = -5000 };
+        engine.Initialize(plates, [], new AtmosphericComposition(), state);
+        return (state, engine);
+    }
+
+    [Theory]
+    [InlineData(128)]
+    [InlineData(256)]
+    public void ArcsGrowInlandAndTrenchesEatTheEdge(int gs)
+    {
+        var (state, engine) = Trench(gs);
+        var before = (float[])state.CrustThicknessMap.Clone();
+        var boundaries = engine.GetBoundaries().ToList();
+        engine.UpdateArcBelts(state, boundaries);
+        engine.GrowArcs(state, 1);
+        var row = gs / 2;
+        var cellKm = Math.PI * 6371 / gs;
+        var gain = Enumerable.Range(gs / 4, gs / 4).Select(c => (km: (gs / 2 - c - 0.5) * 2 * cellKm,
+            km2: (state.CrustThicknessMap[row * gs + c] - before[row * gs + c]) * 2 * cellKm)).ToList();
+        var total = gain.Sum(g => g.km2);
+        Assert.InRange(gain.Sum(g => g.km * g.km2) / total, 110, 240); // centre of the arc, km from the trench
+
+        // About 125 km² of melt and 71 km² of erosion per °/Ma for each km of trench, on any grid.
+        var speed = boundaries.First(b => b.CellIndex == row * gs + gs / 2 - 1).RelativeSpeed;
+        Assert.InRange(total / speed, 70, 160);
+        var edge = row * gs + gs / 2 - 1;
+        var thick = state.CrustThicknessMap[edge];
+        engine.ErodeTrenchEdges(state, boundaries, 1, 0);
+        var ground = (thick - state.CrustThicknessMap[edge]) * 2 * cellKm;
+        Assert.InRange(ground / speed, 0.7 * TectonicEngine.TRENCH_EROSION_KM2_PER_MA, 1.05 * TectonicEngine.TRENCH_EROSION_KM2_PER_MA);
+    }
+
+    [Fact]
+    public void AnEdgeThatIsGroundAwayBecomesSeaFloorOfTheSinkingPlate()
+    {
+        const int Gs = 128;
+        var (state, engine) = Trench(Gs);
+        var edge = Gs / 2 * Gs + Gs / 2 - 1;
+        state.CrustThicknessMap[edge] = 15.1f;
+        int[] around = [edge, edge - 1, edge - Gs, edge + Gs];
+        var before = around.Sum(i => state.CrustThicknessMap[i]);
+        engine.ErodeTrenchEdges(state, engine.GetBoundaries().ToList(), 1, 0);
+        Assert.Equal(1, state.PlateMap[edge]);
+        Assert.Equal(7, state.CrustThicknessMap[edge]);
+        Assert.Equal(0, state.PlateMap[edge - 1]);
+        Assert.InRange(around.Sum(i => state.CrustThicknessMap[i]), before - 2, before - 0.1); // only wear is lost
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RiversFillInlandSeasButWavesKeepOceanShelvesUnderWater(bool oceanNearby)
+    {
+        const int Gs = 64;
+        var state = new SimulationState(Gs);
+        Array.Fill(state.CrustThicknessMap, 30);
+        Array.Fill(state.PrecipitationMap, 1000f);
+        // A high coast beside a sea 30 m deep.
+        for (var i = 0; i < state.CellCount; i++)
+            state.HeightMap[i] = i % Gs < Gs / 2 ? 300 + 10 * (Gs / 2 - i % Gs)
+                : oceanNearby && i % Gs > Gs / 2 ? -3000 : -30;
+        var strat = new StratigraphyStack();
+        for (var i = 0; i < state.CellCount; i++) strat.InitializeBasement(i, false, -100);
+        var rivers = new ErosionEngine(Gs);
+        for (var t = 0; t < 200; t++)
+        {
+            // An ocean is too big for one shore to fill.
+            for (var i = 0; oceanNearby && i < state.CellCount; i++)
+                if (i % Gs > Gs / 2) state.HeightMap[i] = -3000;
+            rivers.Tick(t, 1, state, strat, new Xoshiro256ss(1));
+        }
+        var coast = state.HeightMap[Gs / 2 * Gs + Gs / 2];
+        if (oceanNearby) Assert.InRange(coast, -30, -19);
+        else Assert.InRange(coast, 0, 200);
+    }
+
     /// <summary>Edge length of thick crust in cells, its area, and the number of separate pieces.</summary>
     private static (int edge, double area, int pieces) Shape(float[] crust, int gs)
     {

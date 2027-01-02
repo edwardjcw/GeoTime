@@ -30,6 +30,14 @@ public sealed class ErosionEngine(int gridSize)
     private const double MaxFanGrowthMPerMa = 50;
     /// <summary>Waves keep shelves from building up above this height (m).</summary>
     private const float WaveBaseM = -20;
+    /// <summary>
+    /// Ocean swell dies out over some hundred km of shallow water (Irwin, 1965). Further in than this
+    /// from water deeper than <see cref="ShelfEdgeM"/>, rivers outpace the waves and turn sea into land.
+    /// </summary>
+    private const double SwellReachKm = 300;
+    private const float ShelfEdgeM = -200;
+    /// <summary>Height (m) of the plain that a delta builds there.</summary>
+    private const float DeltaPlainM = 1;
     private const int Levels = 12000; // one-metre steps used to order the land by height
 
     /// <summary>
@@ -56,6 +64,8 @@ public sealed class ErosionEngine(int gridSize)
     private readonly int[] _nextAtLevel = new int[gridSize * gridSize];
     private readonly int[] _firstAtLevel = new int[Levels];
     private readonly float[] _rowWidth = [.. Enumerable.Range(0, gridSize).Select(r => (float)GridGeometry.RowWeight(r, gridSize))];
+    private readonly bool[] _mouth = new bool[gridSize * gridSize]; // sea cells that a river enters
+    private readonly bool[] _swell = new bool[gridSize * gridSize]; // within reach of ocean waves
     private readonly bool[] _swept = new bool[gridSize * gridSize];
 
     /// <summary>Cells where the latest tick cut or buried the surface, so no soil film can lie there.</summary>
@@ -71,6 +81,8 @@ public sealed class ErosionEngine(int gridSize)
         ComputeFlowGraph(hm);
         OrderDownstream();
         ComputeDrainageArea(hm, state);
+        Parallel.For(0, cc, i => _swell[i] = hm[i] < ShelfEdgeM);
+        GridGeometry.Widen(_swell, gridSize, SwellReachKm);
 
         // ── 1. Cut the land. Cells do not affect each other, so rows run in parallel. ──
         Parallel.For(0, gridSize, row =>
@@ -80,6 +92,7 @@ public sealed class ErosionEngine(int gridSize)
                 _sedLoad[i] = meltwaterLoad?[i] ?? 0;
                 _deposited[i] = 0;
                 _cut[i] = 0;
+                _mouth[i] = false;
                 if (hm[i] < 0 || _dropM[i] <= 0) continue; // rivers only cut land
                 double boost = state.RiverChannelMap[i] >= RiverChannelErodeThreshold
                     ? RiverChannelErosionBoost : 1.0;
@@ -113,14 +126,16 @@ public sealed class ErosionEngine(int gridSize)
             var width = RowWidth(i);
             var thickness = _sedLoad[i] / width;
             var ds = _downstream[i];
+            if (ds >= 0 && hm[i] >= 0 && hm[ds] < 0) _mouth[ds] = true;
+            var room = Math.Max(0, (_mouth[i] && !_swell[i] ? DeltaPlainM : WaveBaseM) - hm[i]);
             float drop;
             if (ds < 0) // the bottom of the sea, or of a planet without one
             {
                 drop = (float)Math.Min(thickness, MaxFanGrowthMPerMa * deltaMa);
-                if (hm[i] < 0) drop = Math.Min(drop, Math.Max(0, WaveBaseM - hm[i]));
+                if (hm[i] < 0) drop = Math.Min(drop, room);
             }
             else if (hm[i] < 0)
-                drop = Math.Min(thickness * (float)StillWaterDeposition, Math.Max(0, WaveBaseM - hm[i]));
+                drop = Math.Min(thickness * (float)StillWaterDeposition, room);
             else if (_water[i] > hm[i])
                 drop = Math.Min(thickness * (float)StillWaterDeposition, _water[i] - hm[i]);
             else drop = 0;
