@@ -295,59 +295,6 @@ public class OptimizationTests
             "DirtyMask should be a valid bool array");
     }
 
-    // ── State bundle binary layout ─────────────────────────────────────────────
-
-    [Fact]
-    public void StateBundleLayout_ByteSize()
-    {
-        // Verify that the bundle size formula is correct.
-        var gs = 4;
-        var cc = gs * gs;
-        var expectedBytes = cc * sizeof(float) * 3;
-
-        // Simulate what the endpoint does
-        var height = new float[cc];
-        var temp   = new float[cc];
-        var precip = new float[cc];
-        for (var i = 0; i < cc; i++) { height[i] = i * 1.5f; temp[i] = i * 0.5f; precip[i] = i * 2f; }
-
-        var floatBytes = cc * sizeof(float);
-        var result = new byte[floatBytes * 3];
-        Buffer.BlockCopy(height, 0, result, 0,              floatBytes);
-        Buffer.BlockCopy(temp,   0, result, floatBytes,     floatBytes);
-        Buffer.BlockCopy(precip, 0, result, floatBytes * 2, floatBytes);
-
-        Assert.Equal(expectedBytes, result.Length);
-    }
-
-    [Fact]
-    public void StateBundleLayout_DataPreservedRoundTrip()
-    {
-        var gs = 4;
-        var cc = gs * gs;
-        var height = Enumerable.Range(0, cc).Select(i => (float)i).ToArray();
-        var temp   = Enumerable.Range(0, cc).Select(i => (float)(i * 0.5)).ToArray();
-        var precip = Enumerable.Range(0, cc).Select(i => (float)(i * 2)).ToArray();
-
-        // Serialize (what backend does)
-        var floatBytes = cc * sizeof(float);
-        var buf = new byte[floatBytes * 3];
-        Buffer.BlockCopy(height, 0, buf, 0,              floatBytes);
-        Buffer.BlockCopy(temp,   0, buf, floatBytes,     floatBytes);
-        Buffer.BlockCopy(precip, 0, buf, floatBytes * 2, floatBytes);
-
-        // Deserialize (what frontend does)
-        var heightOut = new float[cc];
-        var tempOut   = new float[cc];
-        var precipOut = new float[cc];
-        Buffer.BlockCopy(buf, 0,              heightOut, 0, floatBytes);
-        Buffer.BlockCopy(buf, floatBytes,     tempOut,   0, floatBytes);
-        Buffer.BlockCopy(buf, floatBytes * 2, precipOut, 0, floatBytes);
-
-        Assert.Equal(height, heightOut);
-        Assert.Equal(temp,   tempOut);
-        Assert.Equal(precip, precipOut);
-    }
 
     // ── BiomatterEngine and the dirty mask ──────────────────────────────────
 

@@ -1231,25 +1231,24 @@ test.describe('Phase 10 – First-Person Height', () => {
     await page.screenshot({ path: 'e2e/screenshots/first-person-terrain-height.png', fullPage: false });
   });
 
-  test('first-person mode indicator appears at close zoom', async ({ page }) => {
-    const canvas = globeCanvas(page);
-    const box = await canvas.boundingBox();
+  test('first person shows the ground below the horizon', async ({ page }) => {
+    await page.goto('/#view=23,45,1.02'); // where the sun is overhead
+    await page.reload();
+    await expect(page.locator('text=First-Person')).toBeVisible({ timeout: 10_000 });
+    await page.waitForTimeout(1000);
 
-    if (box) {
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-      // Scroll in to trigger first-person threshold
-      for (let i = 0; i < 30; i++) {
-        await page.mouse.wheel(0, -100);
-        await page.waitForTimeout(15);
-      }
-      await page.waitForTimeout(1000);
-    }
-
-    // At very close zoom, first-person mode may be triggered
-    // The test verifies no crash occurs, not exact behavior (depends on terrain)
-    const fpIndicator = page.locator('text=First-Person');
-    // Just verify the app is still functional
-    await expect(globeCanvas(page)).toBeVisible();
+    const lit = await globeCanvas(page).evaluate((canvas: HTMLCanvasElement) => {
+      const copy = document.createElement('canvas');
+      copy.width = 64;
+      copy.height = 64;
+      const context = copy.getContext('2d')!;
+      context.drawImage(canvas, 0, 0, 64, 64);
+      const below = context.getImageData(0, 48, 64, 16).data;
+      let count = 0;
+      for (let i = 0; i < below.length; i += 4) if (below[i] + below[i + 1] + below[i + 2] > 20) count++;
+      return count / (below.length / 4);
+    });
+    expect(lit).toBeGreaterThan(0.95);
   });
 });
 

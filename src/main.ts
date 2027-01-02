@@ -136,18 +136,12 @@ async function refreshLabels(replaced = false): Promise<void> {
   }
 }
 
-/** Upload a height/temperature/precipitation bundle to the terrain. */
+/** Show a state bundle as terrain. */
 function showStateBundle(bundle: api.StateBundle): void {
   lastStateBundle = bundle;
   renderer.updateHeightMap(bundle.heightMap, GRID_SIZE);
-  // Biome-influenced base texture for the default (non-overlay) view. Overlays are
-  // translucent and can be switched off at any time, so keep it current under them.
-  renderer.updateBiomeBaseMap(
-    bundle.temperatureMap,
-    bundle.precipitationMap,
-    bundle.heightMap,
-    GRID_SIZE,
-  );
+  // Overlays are translucent and can be switched off at any time, so keep this current under them.
+  renderer.updateGround(bundle, GRID_SIZE);
 }
 
 async function showPlateMaps(isCurrent: () => boolean, signal?: AbortSignal): Promise<void> {
@@ -246,6 +240,12 @@ function seedFromURL(): number | null {
     if (val > 0 && val <= 0xffff_fffe) return val;
   }
   return null;
+}
+
+/** Starting camera from `#view=lat,lon,distance` (degrees; globe radius = 1), if given. */
+function applyViewFromURL(): void {
+  const match = window.location.hash.match(/view=(-?[\d.]+),(-?[\d.]+),([\d.]+)/);
+  if (match) renderer.setCameraView(Number(match[1]), Number(match[2]), Number(match[3]));
 }
 
 /** Waits between attempts to reach the backend at startup (ms). */
@@ -415,11 +415,12 @@ function logLayerMapStats(layer: string, stats: MapStats): void {
 /** Return the cached map if there is one, else fetch it. */
 async function loadLayerMap(
   layer: string,
-  cached: Float32Array | undefined,
-  fetchMap: (signal?: AbortSignal) => Promise<Float32Array>,
+  cached: Float32Array | Uint8Array | undefined,
+  fetchMap: (signal?: AbortSignal) => Promise<Float32Array | Uint8Array>,
   signal?: AbortSignal,
 ): Promise<Float32Array> {
-  const data = cached ?? await fetchMap(signal);
+  const loaded = cached ?? await fetchMap(signal);
+  const data = loaded instanceof Float32Array ? loaded : Float32Array.from(loaded);
   logLayerMapStats(layer, computeMapStats(data));
   return data;
 }
@@ -447,11 +448,11 @@ const LAYER_LEGENDS: Record<string, { title: string; items: Array<{ color: strin
     ],
   },
   clouds: {
-    title: 'Cloud Cover (proxy)',
+    title: 'Cloud Cover',
     items: [
-      { color: 'rgb(60,60,60)',   label: 'Clear / dry' },
+      { color: 'rgb(60,60,60)',   label: 'Clear' },
       { color: 'rgb(150,150,150)', label: 'Partly cloudy' },
-      { color: 'rgb(255,255,255)', label: 'Overcast / wet' },
+      { color: 'rgb(255,255,255)', label: 'Overcast' },
     ],
   },
   biomass: {
@@ -648,8 +649,8 @@ async function refreshEventLayerTypes(): Promise<void> {
 
 /** Data overlays that colour a single scalar field. */
 const SCALAR_LAYERS: Record<string, {
-  cached?: keyof api.StateBundle;
-  fetchMap: (signal?: AbortSignal) => Promise<Float32Array>;
+  cached?: 'heightMap' | 'temperatureMap' | 'precipitationMap' | 'cloudCover';
+  fetchMap: (signal?: AbortSignal) => Promise<Float32Array | Uint8Array>;
   toRgba: (data: Float32Array) => Uint8Array;
 }> = {
   temperature: {
@@ -663,9 +664,9 @@ const SCALAR_LAYERS: Record<string, {
     toRgba: (d) => buildScalarLayerRgba(d, precipitationColor, 0, 2500, 180),
   },
   clouds: {
-    cached: 'precipitationMap',
-    fetchMap: api.getPrecipitationMap,
-    toRgba: (d) => buildScalarLayerRgba(d, cloudColor, 0, 2500, 160),
+    cached: 'cloudCover',
+    fetchMap: async (signal) => (await api.getStateBundle(GRID_SIZE * GRID_SIZE, signal)).cloudCover,
+    toRgba: (d) => buildScalarLayerRgba(d, cloudColor, 0, 255, 160),
   },
   biomass: {
     fetchMap: api.getBiomassMap,
@@ -843,6 +844,8 @@ shell.onWeatherMonthChange(async (month: number) => {
     if (isLatest()) reportError('Weather month change failed:', err);
   }
 });
+
+shell.onCloudsToggle((visible) => renderer.setCloudsVisible(visible));
 
 // Wind map toggle
 shell.onWindToggle((active: boolean) => {
@@ -1654,4 +1657,5 @@ onResize();
 // ── Startup ─────────────────────────────────────────────────────────────────
 // Last, so that everything above is initialised. The sim loop starts by itself
 // once the planet has loaded.
+applyViewFromURL();
 void startSession();

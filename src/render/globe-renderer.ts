@@ -1,111 +1,51 @@
 // ─── Globe Renderer ─────────────────────────────────────────────────────────
-// Three.js WebGL renderer for the GeoTime globe, using a custom ShaderMaterial
-// to displace icosphere vertices by height and color them by elevation band.
+// Three.js WebGL renderer for the GeoTime globe: a mesh centred on the viewer, displaced by height and
+// shaded per pixel (see shaders/globe.ts), with data overlays on the same mesh.
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { createIcosphere } from './icosphere';
-
-// ─── GLSL Shaders ───────────────────────────────────────────────────────────
-
-const vertexShader = /* glsl */ `
-uniform sampler2D uHeightMap;
-uniform float uDisplacementScale;
-
-varying float vHeight;
-varying vec3 vNormal;
-varying vec3 vWorldPos;
-varying vec2 vUv;
-
-void main() {
-  // Sample height from equirectangular texture using UV
-  float height = texture2D(uHeightMap, uv).r;
-  vHeight = height;
-  vUv = uv;
-
-  // Displace vertex along normal
-  vec3 displaced = position + normal * height * uDisplacementScale;
-
-  vNormal = normalize(normalMatrix * normal);
-  vec4 worldPos = modelMatrix * vec4(displaced, 1.0);
-  vWorldPos = worldPos.xyz;
-
-  gl_Position = projectionMatrix * viewMatrix * worldPos;
-}
-`;
-
-const fragmentShader = /* glsl */ `
-uniform vec3 uSunDirection;
-uniform sampler2D uBiomeBase;
-uniform float uBiomeBlend;
-
-varying float vHeight;
-varying vec3 vNormal;
-varying vec3 vWorldPos;
-varying vec2 vUv;
-
-// Elevation thresholds (in meters, normalised by the data range)
-// The heightMap stores raw meter values; we colour by those bands.
-vec3 getTerrainColor(float h) {
-  // Ocean: deep blue → shallow blue
-  if (h < 0.0) {
-    float t = clamp(h / -8000.0, 0.0, 1.0); // -8 000 m deepest
-    return mix(vec3(0.05, 0.20, 0.55), vec3(0.01, 0.05, 0.20), t);
-  }
-  // Low land: green
-  if (h < 2000.0) {
-    float t = h / 2000.0;
-    return mix(vec3(0.15, 0.55, 0.15), vec3(0.40, 0.55, 0.20), t);
-  }
-  // Highland: brown
-  if (h < 5000.0) {
-    float t = (h - 2000.0) / 3000.0;
-    return mix(vec3(0.55, 0.40, 0.20), vec3(0.60, 0.55, 0.45), t);
-  }
-  // Mountain peaks: white
-  float t = clamp((h - 5000.0) / 4000.0, 0.0, 1.0);
-  return mix(vec3(0.60, 0.55, 0.45), vec3(1.0, 1.0, 1.0), t);
-}
-
-void main() {
-  vec3 elevColor = getTerrainColor(vHeight);
-
-  // Blend with biome base texture when available
-  vec4 biomeCol = texture2D(uBiomeBase, vUv);
-  // Only blend on land cells and when biome blend is active
-  float blendFactor = uBiomeBlend * step(0.0, vHeight) * biomeCol.a;
-  vec3 baseColor = mix(elevColor, biomeCol.rgb, blendFactor);
-
-  // Simple directional (sun) + ambient lighting
-  float NdotL = max(dot(vNormal, normalize(uSunDirection)), 0.0);
-  vec3 ambient = 0.25 * baseColor;
-  vec3 diffuse = 0.75 * baseColor * NdotL;
-
-  gl_FragColor = vec4(ambient + diffuse, 1.0);
-}
-`;
-
-// ─── Biome color shaders ────────────────────────────────────────────────────
+import type { StateBundle } from '../api/backend-client';
+import { groundColors } from './ground-colors';
+import { DISPLACEMENT_SCALE, ViewMesh } from './view-mesh';
+import { globeFragmentShader, globeVertexShader } from './shaders/globe';
+import { displacementGlsl, gridUvGlsl } from './shaders/terrain';
+import { Sky, skyQuality } from './sky';
 
 // ─── Event-layer overlay shaders (Phase D6) ──────────────────────────────────
 
 const eventLayerVertexShader = /* glsl */ `
-uniform sampler2D uHeightMap;
-uniform float uDisplacementScale;
-varying vec2 vUv;
+${displacementGlsl}
 void main() {
-  vUv = uv;
-  float height = texture2D(uHeightMap, uv).r;
-  vec3 pos = position + normal * (height * uDisplacementScale + 0.003);
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+  gl_Position = placed(0.003);
 }
 `;
 
+/** Name of the graphics device, needed before the real canvas exists. */
+function graphicsName(): string {
+  const gl = document.createElement('canvas').getContext?.('webgl2');
+  const info = gl?.getExtension('WEBGL_debug_renderer_info');
+  const name = gl && info ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) : '';
+  gl?.getExtension('WEBGL_lose_context')?.loseContext(); // browsers allow only a few at a time
+  return name;
+}
+
+/** Rivers and lakes as the terrain shader reads them: flow, direction and lake depth of each cell. */
+function waterTexture(flow: Uint8Array, direction: Uint8Array, lake: Uint8Array, size: number): THREE.DataTexture {
+  const rgba = new Uint8Array(size * size * 4);
+  for (let i = 0; i < size * size; i++) rgba.set([flow[i], direction[i], lake[i], 255], i * 4);
+  const texture = new THREE.DataTexture(rgba, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+  texture.flipY = true;
+  texture.needsUpdate = true;
+  return texture;
+}
+
 const eventLayerFragmentShader = /* glsl */ `
 uniform sampler2D uEventMap;
-varying vec2 vUv;
+${gridUvGlsl}
+uniform vec3 uNadir;
+varying vec3 vOffset;
 void main() {
-  vec4 col = texture2D(uEventMap, vUv);
+  vec4 col = texture2D(uEventMap, gridUv(uNadir + vOffset));
   if (col.a < 0.01) discard;
   gl_FragColor = col;
 }
@@ -126,45 +66,31 @@ const EVENT_LAYER_PALETTE: Record<string, [number, number, number]> = {
   default:               [200, 200,  80],
 };
 
-// The biome overlay reads the same heightmap as the terrain so it displaces
-// its vertices by the same amount, placing it exactly on the terrain surface
-// (plus a tiny epsilon to prevent z-fighting).
+// Each overlay sits a hair above the terrain, at its own height, to prevent z-fighting.
 const biomeVertexShader = /* glsl */ `
-uniform sampler2D uHeightMap;
-uniform float uDisplacementScale;
-
-varying vec2 vUv;
+${displacementGlsl}
 void main() {
-  vUv = uv;
-  float height = texture2D(uHeightMap, uv).r;
-  // Apply the same displacement as the terrain, plus a tiny offset so the
-  // overlay always sits on top of the terrain surface.
-  vec3 pos = position + normal * (height * uDisplacementScale + 0.002);
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+  gl_Position = placed(0.002);
 }
 `;
 
 const biomeFragmentShader = /* glsl */ `
 uniform sampler2D uBiomeMap;
-varying vec2 vUv;
+${gridUvGlsl}
+uniform vec3 uNadir;
+varying vec3 vOffset;
 
 void main() {
-  vec4 col = texture2D(uBiomeMap, vUv);
+  vec4 col = texture2D(uBiomeMap, gridUv(uNadir + vOffset));
   if (col.a < 0.01) discard;
   gl_FragColor = col;
 }
 `;
 
 const plateVertexShader = /* glsl */ `
-uniform sampler2D uHeightMap;
-uniform float uDisplacementScale;
-varying vec2 vUv;
+${displacementGlsl}
 void main() {
-  vUv = uv;
-  float height = texture2D(uHeightMap, uv).r;
-  // Match terrain displacement so plates sit on the surface, not inside it.
-  vec3 pos = position + normal * (height * uDisplacementScale + 0.0025);
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(pos, 1.0);
+  gl_Position = placed(0.0025);
 }
 `;
 
@@ -173,7 +99,9 @@ uniform sampler2D uPlateMap;
 uniform sampler2D uSutureMap;
 uniform float uMuted;
 uniform float uGridSize;
-varying vec2 vUv;
+${gridUvGlsl}
+uniform vec3 uNadir;
+varying vec3 vOffset;
 
 // Hash a float into a pseudo-random colour
 vec3 plateColor(float id) {
@@ -202,6 +130,7 @@ bool isActiveBoundary(vec2 uv) {
 }
 
 void main() {
+  vec2 vUv = gridUv(uNadir + vOffset);
   float id = plateIdAt(vUv);
   if (id < 0.5) discard;
   vec3 col = plateColor(id);
@@ -224,12 +153,20 @@ void main() {
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
-const SUBDIVISION_LEVEL = 5; // ~20 480 triangles
-// Heights are stored in metres; 5e-6 gives ~4% visual exaggeration at 8 000 m peaks.
-const DISPLACEMENT_SCALE = 5e-6;
+/** How much steeper slopes look to the sun than they are; independent of the scale above. */
+const RELIEF_STRENGTH = 12;
+/** Towards the sun, which stands still: the camera moves around a fixed globe. */
+const EXPOSURE = 1.15;
+const SUN_DIRECTION = new THREE.Vector3(5, 3, 5).normalize();
 const CAMERA_DISTANCE = 3.0;
 // Camera distance at which we enter first-person mode (globe radius = 1.0)
 const FIRST_PERSON_THRESHOLD = 1.05;
+/** Eye height of someone six feet tall, on the same scale as the terrain (globe radii). */
+const EYE_HEIGHT = 1.8288 * DISPLACEMENT_SCALE;
+/** First-person view distances (globe radii): from just below the eye to past the highest peaks' horizon. */
+const FIRST_PERSON_NEAR = EYE_HEIGHT * 0.25;
+const FIRST_PERSON_FAR = 0.5;
+const ORBIT_FAR = 100;
 
 // ─── Biome Color Lookup (Whittaker diagram) ──────────────────────────────────
 
@@ -284,14 +221,14 @@ export class GlobeRenderer {
   private eventLayerMaterial: THREE.ShaderMaterial | null = null;
   private eventLayerTexture: THREE.DataTexture | null = null;
 
-  private biomeBaseTexture: THREE.DataTexture | null = null;
+  private groundTexture: THREE.DataTexture;
+  private waterTexture = waterTexture(new Uint8Array(1), new Uint8Array([255]), new Uint8Array(1), 1);
+  private readonly sky: Sky;
+  private readonly view: ViewMesh;
 
   private triangleCount: number;
   private _isFirstPerson = false;
   private _cameraChangeCb: ((isFirstPerson: boolean) => void) | null = null;
-
-  // ── Water mesh ───────────────────────────────────────────────────────────
-  private _waterMesh: THREE.Mesh | null = null;
 
   // ── First-person controls state ──────────────────────────────────────────
   private _fpKeys = new Set<string>();
@@ -299,6 +236,10 @@ export class GlobeRenderer {
   private _fpLon = 0;
   private _fpYaw = 0;
   private _fpPitch = 0;
+  /** Height (globe radii) from which the viewer is still coming down, and where that began. */
+  private _fpDrop = 0;
+  private _fpDropFrom = 0;
+  private _fpDropTime = 0;
   private _fpPointerLocked = false;
   private _fpClickHandler: (() => void) | null = null;
   private _fpPLChangeHandler: (() => void) | null = null;
@@ -317,31 +258,31 @@ export class GlobeRenderer {
   /** Scratch vector to avoid allocations in hot animation path. */
   private _windScratch = new THREE.Vector3();
 
-  // ── First-person terrain height map (CPU copy for camera positioning) ────
-  private _fpHeightMap: Float32Array | null = null;
-  private _fpHeightGridSize = 512;
-
   constructor(container: HTMLElement) {
     // ── Renderer ──────────────────────────────────────────────────────────
+    const quality = skyQuality(graphicsName());
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: quality.antialias,
       powerPreference: 'high-performance',
       preserveDrawingBuffer: true,
     });
     this.renderer.domElement.dataset.testid = 'globe-canvas';
-    this.renderer.setPixelRatio(window.devicePixelRatio);
+    this.renderer.setPixelRatio(window.devicePixelRatio * quality.resolution);
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(this.renderer.domElement);
 
     // ── Scene ─────────────────────────────────────────────────────────────
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x000000);
+    // Only the planet's own shader applies this; overlays keep their exact legend colours.
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = EXPOSURE;
 
     // ── Camera ────────────────────────────────────────────────────────────
     const aspect = container.clientWidth / container.clientHeight;
     // Near plane starts at 0.01 (orbital distance ~3) and is adjusted
-    // dynamically in render() to 0.001 when in first-person surface mode.
-    this.camera = new THREE.PerspectiveCamera(50, aspect, 0.01, 100);
+    // in render(); standing on the surface needs a much nearer one.
+    this.camera = new THREE.PerspectiveCamera(50, aspect, 0.01, ORBIT_FAR);
     this.camera.position.set(0, 0, CAMERA_DISTANCE);
 
     // ── Controls (arcball with inertia) ───────────────────────────────────
@@ -350,14 +291,6 @@ export class GlobeRenderer {
     this.controls.dampingFactor = 0.08;
     this.controls.minDistance = 1.001; // Allow zooming all the way to the surface
     this.controls.maxDistance = 10;
-
-    // ── Lights ────────────────────────────────────────────────────────────
-    const sun = new THREE.DirectionalLight(0xffffff, 1.0);
-    sun.position.set(5, 3, 5);
-    this.scene.add(sun);
-
-    const ambient = new THREE.AmbientLight(0xffffff, 0.3);
-    this.scene.add(ambient);
 
     // ── Height DataTexture (1×1 placeholder, replaced by updateHeightMap) ─
     this.heightTexture = new THREE.DataTexture(
@@ -373,64 +306,35 @@ export class GlobeRenderer {
 
     this.heightUniform = { value: this.heightTexture };
 
-    // ── Biome base texture (1×1 transparent placeholder) ──────────────────
-    this.biomeBaseTexture = new THREE.DataTexture(
-      new Uint8Array([0, 0, 0, 0]),
+    // ── Ground colours (1×1 placeholder, replaced by updateGround) ────────
+    this.groundTexture = new THREE.DataTexture(
+      new Uint8Array([120, 110, 95, 0]),
       1,
       1,
       THREE.RGBAFormat,
       THREE.UnsignedByteType,
     );
-    this.biomeBaseTexture.wrapS = THREE.RepeatWrapping;
-    this.biomeBaseTexture.flipY = true;
-    this.biomeBaseTexture.needsUpdate = true;
+    this.groundTexture.needsUpdate = true;
+
+    this.view = new ViewMesh(quality.rings, quality.spokes, this.heightUniform, quality.finest);
+    this.sky = new Sky(this.scene, SUN_DIRECTION, quality, this.view.uniforms);
 
     // ── Globe ShaderMaterial ──────────────────────────────────────────────
     this.globeMaterial = new THREE.ShaderMaterial({
       uniforms: {
-        uHeightMap: this.heightUniform,
-        uDisplacementScale: { value: DISPLACEMENT_SCALE },
-        uSunDirection: { value: new THREE.Vector3(5, 3, 5).normalize() },
-        uBiomeBase: { value: this.biomeBaseTexture },
-        uBiomeBlend: { value: 0.0 },
+        ...this.view.uniforms,
+        ...this.sky.uniforms,
+        uReliefStrength: { value: RELIEF_STRENGTH },
+        uGround: { value: this.groundTexture },
+        uWater: { value: this.waterTexture },
       },
-      vertexShader,
-      fragmentShader,
+      vertexShader: globeVertexShader,
+      fragmentShader: globeFragmentShader,
     });
 
-    // ── Icosphere geometry ────────────────────────────────────────────────
-    const ico = createIcosphere(SUBDIVISION_LEVEL);
-    this.triangleCount = ico.indices.length / 3;
-
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(ico.positions, 3));
-    geometry.setAttribute('uv', new THREE.BufferAttribute(ico.uvs, 2));
-    geometry.setIndex(new THREE.BufferAttribute(ico.indices, 1));
-    // On a unit sphere the normal is the position. (computeVertexNormals would give
-    // the duplicated seam vertices different normals and crack the displaced mesh.)
-    geometry.setAttribute('normal', new THREE.BufferAttribute(ico.positions.slice(), 3));
-
-    this.globeMesh = new THREE.Mesh(geometry, this.globeMaterial);
+    this.triangleCount = this.view.geometry.getIndex()!.count / 3;
+    this.globeMesh = new THREE.Mesh(this.view.geometry, this.globeMaterial);
     this.scene.add(this.globeMesh);
-
-    // ── Ocean water sphere (sits at sea level = radius 1.0) ───────────────
-    // Semi-transparent sphere that visually covers all below-sea-level cells.
-    // Flat facets sink below the true sphere (a 32×16 sphere by up to ~1 900 m at
-    // this displacement scale, so shallow sea floor showed through). Reusing the
-    // terrain's own mesh makes both sink identically: any cell below sea level is
-    // under the water facet, whatever the resolution, at no extra vertex memory.
-    const waterMaterial = new THREE.MeshPhongMaterial({
-      color: 0x006994,
-      transparent: true,
-      opacity: 0.72,
-      side: THREE.FrontSide,
-      depthWrite: false,
-      shininess: 100,
-      specular: new THREE.Color(0x334466),
-    });
-    const waterMesh = new THREE.Mesh(geometry, waterMaterial);
-    this.scene.add(waterMesh);
-    this._waterMesh = waterMesh;
   }
 
   // ── Public API ────────────────────────────────────────────────────────────
@@ -458,10 +362,7 @@ export class GlobeRenderer {
 
     this.heightUniform.value = this.heightTexture;
 
-    // Save a CPU-side reference for first-person terrain height sampling.
-    // The DataTexture keeps this array alive, so saving the same reference is safe.
-    this._fpHeightMap = heightData;
-    this._fpHeightGridSize = gridSize;
+    this.view.setHeights(heightData, gridSize); // the viewer stands on it
   }
 
   /**
@@ -498,8 +399,7 @@ export class GlobeRenderer {
         uniforms: {
           uPlateMap: { value: this.plateTexture },
           uSutureMap: { value: this.sutureTexture },
-          uHeightMap: this.heightUniform,
-          uDisplacementScale: { value: DISPLACEMENT_SCALE },
+          ...this.view.uniforms,
           uMuted: { value: this.plateMuted ? 1.0 : 0.0 },
           uGridSize: { value: gridSize },
         },
@@ -573,36 +473,38 @@ export class GlobeRenderer {
     // Detect first-person mode transition
     const dist = this.camera.position.length();
     const nowFP = dist < FIRST_PERSON_THRESHOLD;
-    if (nowFP !== this._isFirstPerson) {
-      this._isFirstPerson = nowFP;
-      if (nowFP) {
-        // Switch to wider FOV for ground-level perspective
-        this.camera.fov = 75;
-        this.enableFirstPersonControls();
-      } else {
-        // Restore orbital FOV
-        this.camera.fov = 50;
-        this.disableFirstPersonControls();
-      }
-      this._cameraChangeCb?.(nowFP);
-    }
+    this._setFirstPerson(nowFP);
 
     // Dynamically adjust near clipping plane based on camera distance to avoid
-    // depth-buffer precision issues at large distances while still allowing
-    // close surface views.  At surface level (dist ≈ 1.0), use a very small
-    // near plane; at orbit distance (dist ≥ 2), use a larger value.
-    const near = nowFP ? 0.001 : Math.max(0.01, dist * 0.01);
+    // depth-buffer precision issues at large distances. On the surface it must be nearer than
+    // the ground at the viewer's feet, or the ground disappears.
+    const near = nowFP ? Math.min(0.01, FIRST_PERSON_NEAR + this._fpDrop * 0.1) : Math.max(0.01, dist * 0.01);
     if (Math.abs(this.camera.near - near) > near * 0.1) {
       this.camera.near = near;
     }
+    this.camera.far = nowFP ? FIRST_PERSON_FAR : ORBIT_FAR;
     this.camera.updateProjectionMatrix();
 
+    this.view.update(this.camera.position);
+    this.view.uniforms.uPixelAngle.value =
+      (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))) / Math.max(1, this.renderer.domElement.height);
+    this.sky.setDataShown([this.plateMesh, this.biomeMesh, this.eventLayerMesh].some((m) => m?.visible));
+    this.sky.update(this.renderer);
     this.renderer.render(this.scene, this.camera);
 
     // Wind particle animation overlay (runs after WebGL render so particles sit on top)
     if (this._windAnimActive) {
       this._animateWindParticles();
     }
+  }
+
+  private _setFirstPerson(active: boolean): void {
+    if (active === this._isFirstPerson) return;
+    this._isFirstPerson = active;
+    this.camera.fov = active ? 75 : 50; // wider at ground level
+    if (active) this.enableFirstPersonControls();
+    else this.disableFirstPersonControls();
+    this._cameraChangeCb?.(active);
   }
 
   /** Returns true when wind particle animation is running. */
@@ -623,6 +525,20 @@ export class GlobeRenderer {
   /** Returns the current camera distance from the globe centre. */
   getCameraDistance(): number {
     return this.camera.position.length();
+  }
+
+  /** Look at the globe's centre from above a point, in degrees; distance is in globe radii. */
+  setCameraView(lat: number, lon: number, distance: number): void {
+    this._setFirstPerson(false); // render() goes back to it when the new view is close enough
+    const latR = THREE.MathUtils.degToRad(THREE.MathUtils.clamp(lat, -89, 89));
+    const lonR = THREE.MathUtils.degToRad(lon);
+    const r = THREE.MathUtils.clamp(distance, this.controls.minDistance, this.controls.maxDistance);
+    this.camera.position.set(
+      r * Math.cos(latR) * Math.cos(lonR),
+      r * Math.sin(latR),
+      r * Math.cos(latR) * Math.sin(lonR),
+    );
+    this.camera.lookAt(0, 0, 0);
   }
 
   /** Returns the Three.js perspective camera for external projection use (e.g. label renderer). */
@@ -686,8 +602,7 @@ export class GlobeRenderer {
       this.biomeMaterial = new THREE.ShaderMaterial({
         uniforms: {
           uBiomeMap: { value: this.biomeTexture },
-          uHeightMap: this.heightUniform,
-          uDisplacementScale: { value: DISPLACEMENT_SCALE },
+          ...this.view.uniforms,
         },
         vertexShader: biomeVertexShader,
         fragmentShader: biomeFragmentShader,
@@ -732,58 +647,29 @@ export class GlobeRenderer {
   }
 
   /**
-   * Set a biome-influenced base texture that blends into the default terrain view.
-   * This makes the default (non-overlay) view show biome variation such as deserts,
-   * forests, tundra etc. instead of plain elevation bands.
-   * @param temperatureMap  - Float32 array of °C values.
-   * @param precipitationMap - Float32 array of mm/yr equivalent values.
-   * @param heightMap       - Float32 array of elevation values in meters.
-   * @param gridSize        - Width/height of the square grid.
+   * Colour the ground of the plain terrain view from climate, rock, soil, plants and ice, draw its
+   * rivers and lakes, and spread clouds over it.
+   * @param gridSize - Width/height of the square grid.
    */
-  updateBiomeBaseMap(
-    temperatureMap: Float32Array,
-    precipitationMap: Float32Array,
-    heightMap: Float32Array,
-    gridSize: number,
-  ): void {
-    const cellCount = gridSize * gridSize;
-    const rgba = new Uint8Array(cellCount * 4);
+  updateGround(state: StateBundle, gridSize: number): void {
+    this.groundTexture.dispose();
+    this.groundTexture = new THREE.DataTexture(
+      groundColors(state, gridSize), gridSize, gridSize, THREE.RGBAFormat, THREE.UnsignedByteType);
+    this.groundTexture.magFilter = THREE.LinearFilter;
+    this.groundTexture.minFilter = THREE.LinearFilter;
+    this.groundTexture.wrapS = THREE.RepeatWrapping;
+    this.groundTexture.flipY = true;
+    this.groundTexture.needsUpdate = true;
+    this.globeMaterial.uniforms.uGround.value = this.groundTexture;
+    this.waterTexture.dispose();
+    this.waterTexture = waterTexture(state.riverFlow, state.riverDirection, state.lakeDepth, gridSize);
+    this.globeMaterial.uniforms.uWater.value = this.waterTexture;
+    this.sky.setCloudCover(state.cloudCover, gridSize);
+  }
 
-    for (let i = 0; i < cellCount; i++) {
-      const h = heightMap[i];
-      if (h < 0) {
-        // Ocean: no biome color blending (keep elevation shader for oceans)
-        rgba[i * 4 + 3] = 0;
-        continue;
-      }
-      const [r, g, b] = biomeColor(temperatureMap[i], precipitationMap[i]);
-
-      // Add snow on high peaks based on temperature (below -5°C)
-      const temp = temperatureMap[i];
-      const snowFactor = temp < -5 ? Math.min(1, (-5 - temp) / 10) : 0;
-      rgba[i * 4 + 0] = Math.round(r + (255 - r) * snowFactor);
-      rgba[i * 4 + 1] = Math.round(g + (255 - g) * snowFactor);
-      rgba[i * 4 + 2] = Math.round(b + (255 - b) * snowFactor);
-      rgba[i * 4 + 3] = 200; // Strong blend on land
-    }
-
-    if (this.biomeBaseTexture) this.biomeBaseTexture.dispose();
-
-    this.biomeBaseTexture = new THREE.DataTexture(
-      rgba,
-      gridSize,
-      gridSize,
-      THREE.RGBAFormat,
-      THREE.UnsignedByteType,
-    );
-    this.biomeBaseTexture.magFilter = THREE.LinearFilter;
-    this.biomeBaseTexture.minFilter = THREE.LinearFilter;
-    this.biomeBaseTexture.wrapS = THREE.RepeatWrapping;
-    this.biomeBaseTexture.flipY = true;
-    this.biomeBaseTexture.needsUpdate = true;
-
-    this.globeMaterial.uniforms.uBiomeBase.value = this.biomeBaseTexture;
-    this.globeMaterial.uniforms.uBiomeBlend.value = 0.75; // 75% biome blend on land
+  /** Switch clouds on or off. They also step aside while a data overlay is showing. */
+  setCloudsVisible(visible: boolean): void {
+    this.sky.setCloudsVisible(visible);
   }
 
   /** Show or hide the plate overlay. */
@@ -869,8 +755,7 @@ export class GlobeRenderer {
       this.eventLayerMaterial = new THREE.ShaderMaterial({
         uniforms: {
           uEventMap:          { value: this.eventLayerTexture },
-          uHeightMap:         this.heightUniform,
-          uDisplacementScale: { value: DISPLACEMENT_SCALE },
+          ...this.view.uniforms,
         },
         vertexShader: eventLayerVertexShader,
         fragmentShader: eventLayerFragmentShader,
@@ -915,10 +800,9 @@ export class GlobeRenderer {
     );
     const raycaster = new THREE.Raycaster();
     raycaster.setFromCamera(ndc, this.camera);
-    const hits = raycaster.intersectObject(this.globeMesh);
-    if (hits.length === 0) return null;
+    const point = raycaster.ray.intersectSphere(new THREE.Sphere(undefined, 1), new THREE.Vector3());
+    if (!point) return null;
 
-    const point = hits[0].point;
     const r = point.length();
     const lat = Math.asin(Math.max(-1, Math.min(1, point.y / r))) * (180 / Math.PI);
     const lon = Math.atan2(point.z, point.x) * (180 / Math.PI);
@@ -935,7 +819,7 @@ export class GlobeRenderer {
     this.globeMesh.geometry.dispose();
     this.scene.remove(this.globeMesh);
 
-    // Overlays and water share the globe geometry, disposed above.
+    // Overlays share the globe geometry, disposed above.
     this.plateTexture?.dispose();
     this.sutureTexture?.dispose();
     this.plateMaterial?.dispose();
@@ -943,8 +827,9 @@ export class GlobeRenderer {
     this.biomeMaterial?.dispose();
     this.eventLayerTexture?.dispose();
     this.eventLayerMaterial?.dispose();
-    this.biomeBaseTexture?.dispose();
-    (this._waterMesh?.material as THREE.Material | undefined)?.dispose();
+    this.groundTexture.dispose();
+    this.waterTexture.dispose();
+    this.sky.dispose();
     this.scene.clear();
 
     if (this._windCanvas) {
@@ -969,6 +854,8 @@ export class GlobeRenderer {
     this._fpLon = Math.atan2(pos.z, pos.x) * (180 / Math.PI);
     this._fpYaw = 0;
     this._fpPitch = 0;
+    this._fpDrop = this._fpDropFrom = Math.max(0, r - 1);
+    this._fpDropTime = performance.now();
 
     this.controls.enabled = false;
 
@@ -1068,22 +955,11 @@ export class GlobeRenderer {
       this._fpLon = ((this._fpLon + 180) % 360 + 360) % 360 - 180;
     }
 
-    // Position camera 6 feet (1.8288 m) above globe surface at (lat, lon),
-    // taking terrain elevation into account.  For ocean cells (h < 0), the
-    // surface is treated as sea level (0 m) so the user "walks on water".
+    // Stand on the surface as it is drawn, with the sea at sea level.
     const latR = this._fpLat * (Math.PI / 180);
     const lonR = this._fpLon * (Math.PI / 180);
-
-    let terrainH = 0;
-    if (this._fpHeightMap) {
-      const gs = this._fpHeightGridSize;
-      const row = Math.max(0, Math.min(gs - 1, Math.round((90 - this._fpLat) / 180 * gs)));
-      const col = ((Math.round(((this._fpLon + 180) / 360) * gs)) % gs + gs) % gs;
-      terrainH = Math.max(0, this._fpHeightMap[row * gs + col]); // ocean → 0 m
-    }
-
-    const PERSON_HEIGHT_M = 1.8288; // 6 feet in meters
-    const camR = 1.0 + (terrainH + PERSON_HEIGHT_M) * DISPLACEMENT_SCALE;
+    const camR = this.view.surfaceRadius(
+      [Math.cos(latR) * Math.cos(lonR), Math.sin(latR), Math.cos(latR) * Math.sin(lonR)]) + EYE_HEIGHT + this._fpDrop;
     const cx = camR * Math.cos(latR) * Math.cos(lonR);
     const cy = camR * Math.sin(latR);
     const cz = camR * Math.cos(latR) * Math.sin(lonR);
@@ -1098,8 +974,15 @@ export class GlobeRenderer {
     );
     const east = new THREE.Vector3(-Math.sin(lonR), 0, Math.cos(lonR));
 
+    // Come down smoothly, lifting the gaze from the ground below to the horizon.
+    const left = this._fpDrop > 0 ? Math.log(1 + this._fpDrop / EYE_HEIGHT) / Math.log(1 + this._fpDropFrom / EYE_HEIGHT) : 0;
+    const now = performance.now();
+    const seconds = THREE.MathUtils.clamp((now - this._fpDropTime) / 1000, 1 / 60, 0.25); // about 1.5 s in all
+    this._fpDropTime = now;
+    this._fpDrop = this._fpDrop > EYE_HEIGHT ? this._fpDrop * Math.exp(-7.5 * seconds) : 0;
+
     // Compute look direction from yaw (horizontal) and pitch (vertical)
-    const pitchR = this._fpPitch * (Math.PI / 180);
+    const pitchR = THREE.MathUtils.lerp(this._fpPitch, -85, left) * (Math.PI / 180);
     const lookDir = new THREE.Vector3()
       .addScaledVector(north, Math.cos(pitchR) * Math.cos(yawRad))
       .addScaledVector(east, Math.cos(pitchR) * Math.sin(yawRad))

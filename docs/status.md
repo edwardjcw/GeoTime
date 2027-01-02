@@ -1,5 +1,298 @@
 # GeoTime — docs/status.md
 
+## Visual Realism R6 and R7: Detail Close Up, Rivers and Lakes (2027-01-02)
+
+Zooming runs smoothly from orbit to eye height, and large rivers and lakes show. Images: [`images/r6-sky-and-detail.png`](images/r6-sky-and-detail.png).
+
+### Changed behaviour
+
+- **Fine terrain** (`terrain-detail.ts`, `shaders/terrain.ts`): noise from 60 km down to 4 m fills in between grid cells. It is rough where the simulated land is steep and gentle on plains, never drowns land, and makes coasts wind at every scale. It is for display only: inspector and cross-section still show simulated values. The pattern is the same for every planet, not set by its seed as the plan proposed, and does not depend on rock type.
+- **Mesh** (`view-mesh.ts`): rings round the point under the viewer replace the fixed globe mesh, so triangles look about equally large from any height. Overlays use the same rings. `icosphere.ts` is gone.
+- **Eye height**: `terrain-detail.ts` repeats the shader's terrain on the CPU, so the viewer stands on the ground that is drawn. The two must be changed together.
+- **First person**: the camera comes down smoothly and lifts its gaze, instead of jumping to the ground.
+- **Rivers and lakes** (`ErosionEngine.FindWater`): from the flow model that erosion uses. Runoff follows Turc (1954), and river width follows discharge (Leopold and Maddock, 1953), drawn about twice as wide. A hollow holds a lake only if as much water flows in as evaporates from it. The three planets today carry 0.83 to 0.88 million m³ of water a second to the sea.
+- **State bundle**: three more byte maps (river discharge, river direction, lake depth) after cloud cover; now 5 MB. Finding the water takes about 20 ms per request.
+- **Clouds** break into billows up close.
+- **Software renderers** draw at half resolution with no edge smoothing and little fine detail. A frame then takes about as long as before R5.
+
+### Proof
+
+Backend 618/618 on the CPU and 618/618 with `GEOTIME_COMPUTE=auto`, Vitest 516/516, type check and build clean, Playwright 116/116 (the five first-person tests again after the last change, which made the descent run on time instead of frames). The RTX 2070 holds 60 FPS at 1400 x 1000 in every view tried; 1080p was not measured. A simulation step takes 3 to 4% longer than at R4, timed side by side.
+
+### Risks and open points
+
+- Passing down through the cloud layer, clouds can show a hard edge for a moment.
+- Rivers are painted on the ground; they do not cut a valley into the fine terrain, so at eye level they can lie on a slope.
+- Walking speed is unchanged, at about 5.5 km per frame, which is fast for the finer ground.
+
+### Unreal impact
+
+Unreal keeps its old look. It does not read the state bundle, so climate colours, rivers, lakes, sky and fine terrain are missing there. `SimulationOrchestrator.FindWater` holds the water maps, but no separate endpoint serves them yet.
+
+## Continents Keep Their Crust (2027-01-02)
+
+Follow-up to the open point of R4: why so much continent lies under shallow sea.
+
+### Cause
+
+- Arcs added crust at the very edge of the upper plate, and nothing ever wore that edge away. Continents spread to about half of the planet but stayed thin, so the sea stood over their margins.
+- Rivers could fill a sea only up to 20 m below the surface. About 4% of the planet lay at exactly that depth, and inland seas could never become land.
+
+### Changed behaviour
+
+- **Arcs** grow in a belt 170 km inland of the trench, where the slab is deep enough to melt the mantle (`TectonicEngine.UpdateArcBelts`), at 125 km²/Ma for each °/Ma of plate speed.
+- **Trenches** grind down the edge of the upper plate at 71 km²/Ma for each °/Ma (`ErodeTrenchEdges`). Published estimates put the worldwide loss to this [above 1.7 km³ a year](https://mantleplumes.awh.durham.ac.uk/SubductionErosion.html). With sediment loss, crust made and crust destroyed now roughly balance: in test runs at 2 Ga, arcs add 5 to 7 km³ a year and trenches and sediment take about the same.
+- **Trench direction** goes by buoyancy before age: crust of 15 km or more does not sink as ocean floor.
+- **Rivers** turn shallow sea into land, but only more than 300 km from water deeper than 200 m. Nearer the ocean, swell keeps the sea floor 20 m down. Without that rule rivers filled every shelf.
+
+### Result (512 grid, seeds 42 / 7 / 1234)
+
+| | Before | After |
+|---|---|---|
+| Land today, % of the planet | 31 / 34 / 36 | 33 / 38 / 35 |
+| Continental crust (above -500 m), % of the planet | 49 / 45 / 49 | 46 / 46 / 48 |
+| Share of that crust that is dry today | 63 / 77 / 74 | 72 / 83 / 71 |
+| Shelf (0 to -200 m) today, % of the planet | 10 / 8 / 10 | 7 / 6 / 8 |
+| Land over 500 km from the sea today, % of land | 4 / 11 / 18 | 7 / 25 / 9 |
+
+The gain is moderate: 71% of continental crust was dry on average, and now 75%. On the Earth it is about 70%, so what remains is no longer out of line.
+
+### Proof
+
+Backend 616/616 on the CPU, including new tests for arc position, trench wear, and river fill with and without an ocean nearby. Three full histories gave the table.
+
+### Unreal impact
+
+None beyond new terrain. The same seed gives a different planet than before.
+
+## Visual Realism R5: Sea, Sky and Clouds (2027-01-02)
+
+The planet has air, clouds, a sea with depth and sun glitter, and stars.
+
+### Changed behaviour
+
+- **Air** (`shaders/atmosphere.ts`, `sky.ts`): sunlight scattered once by gas and haze, worked out along each line of sight. It gives the blue rim, the haze towards the horizon, warm light at the day-night line and a real sky in first-person view. The air is drawn as tall against the planet as the mountains are (about 6 times true scale), and its depth is that of today's Earth at every age.
+- **Sea** (`shaders/globe.ts`): water absorbs red within metres and blue after about a hundred, so shallow banks are turquoise and deep basins dark blue. Sun glitter follows the wave slopes that Cox and Munk (1954) measured for a 7 m/s wind. The sea mirrors more at grazing angles.
+- **Cloud cover** (`WeatherEngine.CloudCover`): follows from rain against what the air could evaporate. Before, it came from rain alone, which left cold, damp places clear. The belts match what satellites see: about 0.7 at the equator, 0.55 over subtropical seas, 0.8 in the storm tracks, 0.2 in deserts.
+- **Cloud picture** (`shaders/clouds.ts`): the simulated cover decides how much of each place is clouded. The shapes and the spirals of the storms are decoration. Clouds shade the ground.
+- **Switch**: "Show clouds in the sky" in the sidebar, on by default. Clouds also hide while a data overlay shows.
+- **Cloud overlay** shows the simulated cover instead of rain.
+- **State bundle**: a fifth byte map, cloud cover, after soil. It is 256 KB larger.
+- **Software renderers** (CI) draw at lower resolution with a simpler sky. At full resolution a frame took about three times as long as before.
+
+### Proof
+
+Backend 616/616 on the CPU, Vitest 515 tests, type check clean. One Vitest case, the eruption loop of the old client-side tectonic engine, can pass its 15 s limit when the computer is busy. The RTX 2070 holds 60 FPS at 1400 x 1000.
+
+### Risks and open points
+
+- Clouds do not drift.
+- The air does not change with the age of the planet.
+
+### Unreal impact
+
+Unreal does not read the state bundle. It receives the new cloud cover map, but none of the new drawing.
+
+## Visual Realism R4: Climate Colours, and Volcanic Islands (2027-01-01)
+
+Land now takes its colour from the simulated climate, rock, soil, plants and ice, and mantle plumes build island chains. Images: [`images/r4-eras.png`](images/r4-eras.png) (three planets, 3 Ga ago to today) and [`images/plume-islands.png`](images/plume-islands.png).
+
+### Why small islands were missing
+
+A planet had 2 to 5 hotspots that never died, and each put its lava into a single cell. That made lone spikes instead of chains.
+
+### Changed behaviour
+
+- **Plumes** (`VolcanismEngine.BuildChain`, `PlanetGenerator.NewHotspot`): about 40 at a time, which follows from the 2 TW or so that plumes carry; King and Adam (2014) list 54 on Earth. Most are weak. Each lasts 100 Ma on average, and then a new one rises elsewhere.
+- **Plume lava**: 0.16 km³ a year at most (White, 1993), 0.04 on average, over a patch of fixed width along the track of the moving plate, so neither cell size nor step length changes the chain. Plumes erupt once per step. Under thick continents little melts. New volcanoes stand high and then sink as the plate yields, which drowns old islands.
+- **Lava weighs what basalt weighs** (`VolcanismEngine.BasaltLift`): the crust map counts in granite-like crust, so lava (2.95 t/m³) adds 0.58 km of it per km. Lava plateaus therefore sink at trenches until they are 29 km thick; Cloos (1993) found about 30 km. Counted as granite they never sank, filled the oceans and flooded the continents.
+- **Plants** (`VegetationEngine.StandingBiomass`): mass follows from temperature, rain, soil depth and oxygen. Plants grow on the full grid instead of the 128 climate grid. The regrowth rate is gone: forests regrow within centuries, far inside one step.
+- **Green land starts when the air allows it, not on a date.** Roots fail below 2% oxygen and breathe freely from 6%; barley roots behave that way. The plan said 470 Ma ago, which is Earth's history. These planets pass 5% about 2 Ga ago. How long life needs to invent land plants is not modelled.
+- **Climate maps** are stretched to the full grid with cubic splines, which leave no creases.
+- **State bundle**: after the three float maps come four byte maps (plants, land ice, rock type, soil) and the oxygen share; see `StateBundle.cs`. It grew from 3 MB to 4 MB.
+- **Colours** (`ground-colors.ts`): blended without classes. Soil turns from grey to rust once the air holds oxygen. Snow and sea ice use the temperature range that the climate engine uses for reflected sunlight.
+- The hazy early sky of the plan is left out: the simulated air never holds enough methane to make haze.
+
+### Result (512 grid, seeds 42 / 7 / 1234)
+
+| | 3 Ga ago | 2 Ga ago | 1 Ga ago | Today | Today, last commit |
+|---|---|---|---|---|---|
+| Land, % of the planet | 42 / 35 / 42 | 40 / 38 / 40 | 36 / 39 / 36 | 31 / 34 / 36 | 40 / 38 / 40 |
+| Land over 500 km from the sea, % of land | 46 / 45 / 50 | 23 / 40 / 42 | 9 / 30 / 19 | 6 / 13 / 20 | 35 / 30 / 40 |
+| Islands under 100,000 km² | 42 / 119 / 73 | 49 / 72 / 42 | 83 / 42 / 82 | 91 / 67 / 73 | 19 / 33 / 33 |
+| Oxygen, % of the air | 0 | 5.6 | 20 | 28 | |
+| Land with plants, % | 0 | 87 / 87 / 83 | 87 / 86 / 86 | 88 / 84 / 83 | |
+| Land with forest, % | 0 | 15 / 14 / 12 | 45 / 33 / 34 | 52 / 39 / 36 | |
+
+A step on the 512 grid takes 168 ms on average, against 159 ms before.
+
+### Proof
+
+All on the final code: backend 610/610 on the CPU and 610/610 with `GEOTIME_COMPUTE=auto`, Vitest 511/511, type check and build clean, Playwright 116/116. Three full histories (4.5 Ga, 512 grid) gave the table above.
+
+Two existing tests changed. The crust balance test uses 4 Ma steps instead of 10, because long steps make too much crust on its 96 grid; its limits are the same. The onset test judges only land that belongs to a terrane, since a plume volcano may sit on a plate border.
+
+### Risks and open points
+
+- Continents were flooded more than before. Fixed; see "Continents Keep Their Crust" above.
+- Plumes still add crust. On a 96 grid, 2 Ga of history ends with 1.00 and 1.16 times the starting crust (seeds 42 and 7), against 0.83 and 0.84 without plumes.
+- Land is mostly the same brightness before oxygen rises.
+- Plants do not yet slow erosion.
+
+### Unreal impact
+
+Unreal does not read the state bundle, so nothing breaks there. It receives the new terrain and biomass maps, but not the new colours.
+
+## Whole Continents and First-Person View (2027-01-01)
+
+Two faults found after R3 are fixed. Where this section disagrees with R3 below, this one is right. Before and after: [`images/whole-continents.png`](images/whole-continents.png). First-person view: [`images/first-person.png`](images/first-person.png).
+
+The rules were judged by physics (rigid plates, conserved crust, no dependence on cell size, published rates), not by likeness to Earth.
+
+### Why continents fell to pieces
+
+1. **Break-up (main cause).** A rule split the largest plate whenever fewer than two thirds of the first plates were left. In a test run on a 256 grid (seed 42, 1.6 Ga) it fired 57 times; the physical trigger, heat trapped under a large continent, fired 3 times. Each split ran along a random line, straight through old cratons.
+2. **Rounding.** Every move copied cells to the nearest place. With motion alone and no geology, 3,000 moves tore one round continent into 235 pieces.
+
+### Changed behaviour
+
+- **Break-up** (`TectonicEngine.WeakestRift`): a continent splits only when it is large enough to trap heat (13% of the planet, at most every 60 Ma), or when two plates are left. The tear follows weak crust such as old sutures, goes round cratons, and leaves two whole halves.
+- **Plate motion** (`PlateAdvector`): each plate keeps its exact outline in a frame that turns with it, so its shape does not wear down.
+- **Collisions** pile up exactly the crust they cover. Roots over 70 km still founder into the mantle.
+- **No dependence on cell size**: arc magma rises in a belt of fixed width (50 km, one standard deviation), and thick crust flows at a fixed rate (50 km²/Ma). Torn margins stretch at 375 km²/Ma. Arc production is back at the published 67 km²/Ma per °/Ma.
+- **First-person view**: the camera stands at eye height on the surface as drawn, and no longer hides the ground near it. Terrain heights are blended at full precision in the vertex shader. `setCameraView` can leave first person.
+- **Snapshots** also store the plate outlines. Older snapshots still load. The same seed gives a different planet than before.
+
+### Result (512 grid, seeds 42 / 7 / 1234)
+
+| | R3, today | 3 Ga ago | 2 Ga ago | 1 Ga ago | Today |
+|---|---|---|---|---|---|
+| Land | 30 / 28 / 29% | 43 / 34 / 43% | 40 / 35 / 43% | 41 / 36 / 41% | 40 / 38 / 40% |
+| Land more than 500 km from the sea | 3.3 / 4.0 / 4.3% | 52 / 47 / 54% | 43 / 45 / 51% | 41 / 35 / 46% | 35 / 30 / 40% |
+| Islands below 100,000 km² | 633 / 675 / 393 | 32 / 132 / 52 | 33 / 93 / 43 | 32 / 50 / 15 | 19 / 33 / 33 |
+| Coast, 60°N to 60°S (1,000 km) | 923 / 849 / 774 | 316 / 387 / 309 | 366 / 318 / 300 | 404 / 392 / 394 | 443 / 497 / 475 |
+| Shelf | 5.6 / 5.0 / 5.6% | 3.0 / 1.8 / 2.6% | 4.4 / 2.2 / 3.3% | 4.1 / 3.4 / 4.5% | 5.4 / 4.7 / 5.4% |
+
+Land above the 22-38% range of the plan is an outcome, not an error: it follows from how much crust and water the planet starts with. That range was taken from Earth and is no longer a goal.
+
+### Proof
+
+| Gate | Result |
+|---|---|
+| Backend tests, `GEOTIME_COMPUTE=cpu` and `auto` | 604/604 each |
+| `npm run typecheck`, `npm run build` | pass |
+| Vitest | 505/505 |
+| Playwright, two shards | 116/116 |
+| 1 Ma tick at 512, last commit and now in turn | mean 153-161 ms (was 141-150), median 127-132 ms (was 113-122) |
+
+New tests: plates stay rigid over 1,500 moves, plates that move together never part, collisions conserve crust, rifts follow sutures, older snapshots load, and the first-person camera stands on the drawn ground and sees it. `OceanFloorStaysYoungAndCrustStaysInBalance` no longer asks for Earth's share of land.
+
+### Risks and open points
+
+- Three test planets on one grid. At 128 and 256 cells, results are similar but not equal: plates move in steps of whole cells.
+- Step size still has some effect on a coarse grid (128, seed 7, 3.8 to 1 Ga ago): crust grows 14% with 20 Ma ticks and shrinks 7% with 5 Ma ticks. Part of that is chance, since the histories diverge. Not measured at 512.
+- Sutures never regain strength with age.
+- Close up, first-person terrain is large flat triangles under a black sky (R5).
+
+### Unreal impact
+
+No API or format change. Unreal receives the new terrain.
+
+## Visual Realism R3 (2027-01-01)
+
+Phase R3 of [`plan-visual-realism.md`](plan-visual-realism.md) is implemented. Before and after: [`images/visual-realism-r3.png`](images/visual-realism-r3.png). Every rate below comes from published geology or climatology; the code comments name the source.
+
+### Changed behaviour
+
+- **Plate motion** (`PlateForces`): plates turn at the rate where slab pull, slab suction, ridge push and mantle drag balance, instead of keeping a random speed. Sea floor older than 180 Ma beside a continent starts to sink (`SUBDUCTION_INITIATION` event). A plate carrying continent over more than 13% of the planet rifts apart.
+- **Ocean floor**: depth follows age, from 2,600 m at ridges to about 5,650 m, so ridges, abyssal plains and trenches appear. Before plates move, lava keeps the floor young.
+- **Sea level**: the planet has a fixed amount of water (a 2,500 m layer; Earth's is about 2,600 m). Large continents or young sea floor make the sea rise.
+- **Erosion** (`ErosionEngine`): rivers flow in 8 directions with true distances, cross lakes to an outlet, and carry sediment to plains, shelves and the deep sea. Cutting depends on slope squared and on runoff from rainfall and temperature. Erosion thins the crust and deposits thicken it.
+- **Mountains**: uplift forms belts about 110 km wide (one standard deviation) with foothills.
+- **Crust budget**: rifts spread crust instead of deleting it. Crust of 15 km or more never sinks; a quarter of ordinary sediment is scraped off. Arcs add crust at Earth's net rate.
+- **Rainfall** (`WeatherEngine`): follows observed zonal means. Mountains no longer lose rain for being cold, and the subtropics dry out inland. Simulated means: about 950 mm/yr over the planet and 780-930 mm over land (Earth: about 990 and 800); before, about 650 and 550.
+- The sea-floor ripples are gone. They came from thinning ocean crust at ridges.
+- Surface processes take steps of up to 1 Ma in long ticks (was 0.5). The unused GPU path for isostasy in `TectonicEngine` is removed, so CPU and GPU share one rule.
+- The same seed gives a different planet than before. Saved snapshots still load; they continue under the new rules.
+
+### Result (512 grid, seeds 42 / 7 / 1234)
+
+| | Target | New planet | 3 Ga ago | 2 Ga ago | 1 Ga ago | Today | Today before R3 |
+|---|---|---|---|---|---|---|---|
+| Land | 22-38% | 28 / 28 / 27% | 41 / 35 / 37% | 35 / 32 / 37% | 32 / 28 / 32% | 30 / 28 / 29% | 14 / 10 / 14% |
+| Surface at 0-1 km | 12% or more | 27 / 26 / 25% | 35 / 26 / 36% | 29 / 26 / 29% | 27 / 23 / 26% | 26 / 23 / 22% | 6 / 5 / 6% |
+| Shelf | 3-8% | 8.7 / 8.3 / 9.1% | 4.8 / 2.1 / 7.3% | 5.5 / 5.1 / 5.7% | 6.1 / 5.1 / 5.9% | 5.6 / 5.0 / 5.6% | 3.7 / 3.3 / 3.7% |
+| Above 4 km | - | 0% | 0.4 / 0.2 / 0% | 0.7 / 0.7 / 0.9% | 1.0 / 1.0 / 1.0% | 0.9 / 0.8 / 1.3% | - |
+
+Land was sampled every 500 Ma: 28 of 30 samples lie in the target range. The others are 40.6% (seed 42, 3 Ga ago) and 40.0% (seed 1234, 2.5 Ga ago).
+
+An idle range 3.5 km high falls to 1.2-1.75 km in 200 Ma, depending on rainfall.
+
+### Proof
+
+| Gate | Result |
+|---|---|
+| Backend tests, `GEOTIME_COMPUTE=cpu` and `auto` | 597/597 each |
+| `npm run typecheck`, `npm run build` | pass |
+| Vitest | 504/504 (one timeout in a first run on a busy machine) |
+| Playwright, two shards | 116/116 |
+| Same seed run five times, CPU and GPU | bit-identical within each mode |
+| 1 Ma tick at 512, same machine, old and new in turn | mean 150-156 ms (was 134-141), median 119-127 ms (was 98-106) |
+
+`ReliefTests` covers ocean depth, the water amount, runoff, lake drainage, crust and sediment budgets, belt width, decay of an idle range, plate forces and a 2 Ga history. Three older tests changed: two for the removed GPU isostasy path are gone, the dry-belt test now checks observed rainfall, and `PlateMotionDoesNotWearContinentsAway` allows up to 1.9 times the crust (was 1.3), because without rivers nothing feeds sediment to the trenches.
+
+### Risks and open points
+
+- Known flaw, also present before R3: in GPU mode on a busy card, a restored run can differ from the original in the last digit (`ContinuingFromASnapshotGivesTheSameHistory` fails now and then). A failed GPU call that falls back to the CPU, which rounds differently, is the likely cause but is not proven.
+- Solved since: continents broke into pieces, and first-person view was black. See the section above.
+- Simplifications: arcs use a net rate that already subtracts crust ground off by the sinking plate; the weight of water and sediment does not bend the crust; ice does not lower sea level.
+- Runoff on land averages about 200 mm/yr, below Earth's 300 or so.
+- Climate colours still have hard edges (R4). The glint is a white disc (R5).
+- The topo overlay works in the app and shows ridges, plains and trenches, but faintly. Its legend calls the colour of the deep plains "Shallow ocean".
+- Not checked: frame rate with the display's 60 fps limit off. It holds 60 fps on an RTX 2070.
+
+### Unreal impact
+
+No API or format change. Unreal receives the new terrain and the new event type in the existing event log.
+
+## Visual Realism R0-R2 (2027-01-01)
+
+Phases R0 to R2 of [`plan-visual-realism.md`](plan-visual-realism.md) are implemented. Before and after: [`images/visual-realism-r0-r2.png`](images/visual-realism-r0-r2.png).
+
+### Changed behaviour
+
+- **Measuring (R0)**: `TerrainMetrics` and `GET /api/diagnostics/terrain` report land, lowland, shelf and coast figures. `npm run realism -- --out <folder>` runs fixed seeds and photographs them; see the top of `tools/realism.mjs` for options. The web app accepts `#view=lat,lon,distance`.
+- **Renderer (R1)**: height and normals are computed per pixel, so coasts follow the data. The sun is fixed in space (it used to follow the camera), the night side is dark, and output is tone mapped. Height exaggeration is about 6x (was about 32x).
+- **Continents (R2)**: `ContinentShaper` grows continents with noise and gives them a shelf and coastal plain. Plate borders and rifts are wavy. Torn continents stretch to a shelf (`SpreadThickCrust`).
+- **Crust budget**: only ocean crust sinks. Thicker crust is scraped onto the overriding plate; otherwise continents lost over a quarter of their crust in 2 Ga.
+- The same seed now gives a different planet than before.
+
+### Result (512 grid, seeds 42 / 7 / 1234)
+
+| | Target | New planet | 500 Ma after plates start | 2 Ga ago | Today |
+|---|---|---|---|---|---|
+| Land | - | 28 / 28 / 27% | 36 / 24 / 36% | 21 / 15 / 23% | 14 / 10 / 14% |
+| Surface at 0-1 km | 12% or more | 27 / 26 / 25% | 33 / 22 / 32% | 10 / 8 / 10% | 6 / 5 / 6% |
+| Shelf | 3-8% | 8.7 / 8.3 / 9.1% | 6.6 / 5.0 / 5.9% | 5.2 / 3.8 / 5.2% | 3.7 / 3.3 / 3.7% |
+| Median coastal land | below 300 m | 40 / 44 / 39 m | 97 / 76 / 102 m | 225 / 227 / 207 m | 283 / 261 / 270 m |
+
+Before: 0.3-3% at 0-1 km, 0-0.4% shelf, coasts at 1,300 m or more.
+
+### Proof
+
+Backend 585/585 (CPU), Vitest 504/504, Playwright 116/116, typecheck pass. 1 Ma tick at 512: 92-94 ms, against 94-97 ms for the previous commit measured the same way; generation takes about 0.1 s longer.
+
+### Risks and open points
+
+- Old planets lost too much land (10-14% today). Fixed in R3, above.
+- Shelves of a new planet are slightly above the target.
+- High mountains look blocky close up, and climate colours still have hard edges (R3 and R4).
+- Not checked: frame rate on a real graphics card (82k triangles, 16 height samples per pixel), the look of first-person mode, and the backend tests in GPU mode.
+
+### Unreal impact
+
+No API or format change. Unreal receives the new terrain automatically; its materials and height exaggeration are unchanged, so it will not match the web view.
+
 ## App Review Fixes (2026-12-31)
 
 All findings in [`app-review-2026-12-30.md`](app-review-2026-12-30.md) are addressed on `feature/plate-landmass-realism`, except the items under "Not verified" and "Left as is". This section is the current baseline; where it disagrees with an older section below, this one is right.

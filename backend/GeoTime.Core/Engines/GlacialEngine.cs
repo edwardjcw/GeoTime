@@ -23,6 +23,9 @@ public sealed class GlacialEngine(int gridSize, GpuComputeService? gpu = null)
 
     public float[] IceThickness { get; } = new float[gridSize * gridSize];
 
+    /// <summary>Rubble (m) from the latest tick that no moraine kept; rivers carry it on.</summary>
+    public float[] MeltwaterLoad { get; } = new float[gridSize * gridSize];
+
     public void Clear() => Array.Fill(IceThickness, 0f);
 
     public double ComputeELA(float[] temperatureMap)
@@ -88,6 +91,7 @@ public sealed class GlacialEngine(int gridSize, GpuComputeService? gpu = null)
         }
 
         // ── Phase 2: erosion/moraine (sequential, neighbor-dependent, stays on CPU)
+        Array.Clear(MeltwaterLoad);
         var starvedKeep = (float)Math.Exp(-STARVED_ICE_DECAY * deltaMa);
         for (var i = 0; i < cc; i++)
         {
@@ -112,9 +116,10 @@ public sealed class GlacialEngine(int gridSize, GpuComputeService? gpu = null)
             var erosion = Math.Min(GLACIAL_EROSION_RATE * IceThickness[i] * (1 + maxSlope * RELIEF_EROSION_FACTOR) * deltaMa, MAX_GLACIAL_EROSION);
             erosion = Math.Min(erosion, hm[i]); // do not carve land below sea level
             if (!(erosion > 0.01)) continue;
-            var actual = strat.ErodeTop(i, erosion);
-            hm[i] -= (float)actual;
+            var actual = erosion;
+            ErosionEngine.Wear(i, actual, state, strat, timeMa);
             totalEroded += actual;
+            MeltwaterLoad[i] = (float)actual;
 
             foreach (var n in neighbors)
             {
@@ -123,6 +128,10 @@ public sealed class GlacialEngine(int gridSize, GpuComputeService? gpu = null)
                 if (moraine > 0.01)
                 {
                     hm[n] += (float)moraine;
+                    state.CrustThicknessMap[n] += (float)(moraine / 1000);
+                    // Cells shrink towards the poles, so compare volumes.
+                    MeltwaterLoad[i] = (float)Math.Max(0, actual - moraine
+                        * GridGeometry.RowWeight(n / gridSize, gridSize) / GridGeometry.RowWeight(i / gridSize, gridSize));
                     totalDepo += moraine;
                     SedimentDeposition.Deposit(strat, n, new StratigraphicLayer
                     {

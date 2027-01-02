@@ -94,24 +94,13 @@ public sealed class SimulationHub(SimulationOrchestrator sim, SimulationBroadcas
     }
 
     /// <summary>
-    /// Push the current state bundle (height + temperature + precipitation as raw float32
-    /// bytes) to the calling client.  Clients should handle "StateBundleData" to receive it.
+    /// Push the current state bundle (see <see cref="StateBundle"/>) to the calling client.  Clients should handle "StateBundleData" to receive it.
     /// </summary>
     public async Task RequestStateBundleBinary()
         => await PushStateBundleAsync();
 
     private async Task PushStateBundleAsync()
-    {
-        var height = sim.State.HeightMap;
-        var temp   = sim.State.TemperatureMap;
-        var precip = sim.State.PrecipitationMap;
-        var floatBytes = height.Length * sizeof(float);
-        var bundle = new byte[floatBytes * 3];
-        Buffer.BlockCopy(height, 0, bundle, 0,              floatBytes);
-        Buffer.BlockCopy(temp,   0, bundle, floatBytes,     floatBytes);
-        Buffer.BlockCopy(precip, 0, bundle, floatBytes * 2, floatBytes);
-        await Clients.Caller.SendAsync("StateBundleData", bundle);
-    }
+        => await Clients.Caller.SendAsync("StateBundleData", StateBundle.Build(sim));
 
     /// <summary>
     /// Stream the current height map to the caller.

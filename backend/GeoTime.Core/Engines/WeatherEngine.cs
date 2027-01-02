@@ -15,6 +15,13 @@ public sealed class WeatherEngine(int gridSize)
     private const double OROG_MAX_BOOST = 1.5;
     private const double OCEAN_RECHARGE_KM = 600;   // distance over which sea air re-moistens
     private const double LAND_DRYING_KM = 2500;     // distance over which inland air dries out
+    private const double DESERT_DRYING_KM = 900;    // the same under the sinking air of the subtropics
+    /// <summary>
+    /// Extra rain per °C of warming. Air holds 7% more water per °C, but the energy to evaporate it
+    /// limits rain to 2-3% (Held and Soden, 2006).
+    /// </summary>
+    private const double RAIN_PER_DEGREE = 0.025;
+    private const double LAPSE_RATE = 6.5;          // °C per km
     private const double MIN_AIR_MOISTURE = 0.2;
     private const double RELAX_PER_MA = 0.7;
     private const int REFERENCE_GRID = 128;
@@ -23,14 +30,27 @@ public sealed class WeatherEngine(int gridSize)
 
     /// <summary>
     /// Zonal-mean annual precipitation (mm/yr) by latitude: wet ITCZ, dry subtropics,
-    /// wet mid-latitude storm tracks, dry poles. Smooth in latitude.
+    /// wet mid-latitude storm tracks, dry poles. Smooth in latitude, and close to the satellite
+    /// record (GPCP): about 1900 at the equator, 700 at 25°, 900 at 45° and 250 near the poles.
     /// </summary>
     public static double ZonalPrecipitation(double latDeg)
     {
         var absLat = Math.Abs(latDeg);
-        return 150
-            + 1800 * Math.Exp(-Math.Pow(absLat / 11, 2))
-            + 800 * Math.Exp(-Math.Pow((absLat - 48) / 12, 2));
+        return 200
+            + 500 * Math.Exp(-Math.Pow(absLat / 62, 4))
+            + 1200 * Math.Exp(-Math.Pow(absLat / 10, 2))
+            + 350 * Math.Exp(-Math.Pow((absLat - 47) / 13, 2));
+    }
+
+    /// <summary>
+    /// Share of the sky under cloud (0-1). Clouds follow relative humidity: the rain a place gets
+    /// against what its air could evaporate (Holland, 1978). Satellites see about 0.7 along the equator
+    /// and the storm tracks, 0.5 over subtropical seas and 0.2 over deserts.
+    /// </summary>
+    public static double CloudCover(double tempC, double precipMm)
+    {
+        var evaporable = 1.2e10 * Math.Exp(-4620 / Math.Max(150, tempC + 273.15)); // mm/yr
+        return 0.2 + 0.75 * (1 - Math.Exp(-2 * Math.Max(0, precipMm) / evaporable));
     }
 
     /// <summary>Cold air holds less water.</summary>
@@ -90,14 +110,17 @@ public sealed class WeatherEngine(int gridSize)
                     }
 
                     var variability = 0.85 + 0.3 * roll[i * 3];
-                    var target = (zonal * TemperatureFactor(temp) * (0.25 + 0.95 * local.air[col]) * variability + cyclonicP)
+                    // The zonal mean already holds the normal cold of each latitude, and rain that falls
+                    // on a mountain condensed from the warm air below it: only a warmer or colder world counts.
+                    var warmth = temp + LAPSE_RATE * Math.Max(0, h) / 1000 - ClimateEngine.SeaLevelTemperature(latDeg);
+                    var target = (zonal * Math.Exp(RAIN_PER_DEGREE * warmth) * (0.1 + local.air[col]) * variability + cyclonicP)
                                  * local.relief[col];
                     var precip = Math.Max(0, state.PrecipitationMap[i] + (target - state.PrecipitationMap[i]) * relax);
                     state.PrecipitationMap[i] = (float)precip;
                     if (precip > 10) local.precipCells++;
 
                     state.CloudTypeMap[i] = (byte)AssignCloud(temp, precip, moisture, absLat);
-                    state.CloudCoverMap[i] = (float)Math.Clamp(moisture * 0.6 + precip / 5000, 0, 1);
+                    state.CloudCoverMap[i] = (float)CloudCover(temp, precip);
                 }
                 return local;
             },
@@ -127,7 +150,9 @@ public sealed class WeatherEngine(int gridSize)
 
         var cellKm = 2 * Math.PI * GridGeometry.EarthRadiusKm * GridGeometry.RowWeight(row, gridSize) / gridSize;
         var recharge = 1 - Math.Exp(-cellKm / OCEAN_RECHARGE_KM);
-        var keep = Math.Exp(-cellKm / LAND_DRYING_KM);
+        var absLat = Math.Abs(GridGeometry.RowLatDeg(row, gridSize));
+        var subtropical = Math.Exp(-Math.Pow((absLat - 24) / 8, 2));
+        var keep = Math.Exp(-cellKm * ((1 - subtropical) / LAND_DRYING_KM + subtropical / DESERT_DRYING_KM));
 
         var moisture = 1.0;
         // The first lap only settles the starting value, since the circle has no beginning.

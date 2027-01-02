@@ -31,7 +31,6 @@ public class PlateLandmassRealismP3Tests
             var cells = Enumerable.Range(0, state.CellCount)
                 .Where(i => state.TerraneMap[i] == terraneId)
                 .ToList();
-            Assert.All(cells, i => Assert.True(state.HeightMap[i] > 0));
             Assert.All(cells, i => Assert.True(state.CrustThicknessMap[i] >= 20));
         }
 
@@ -40,14 +39,14 @@ public class PlateLandmassRealismP3Tests
     }
 
     [Fact]
-    public void P3_OceanCells_HaveZeroTerrane()
+    public void P3_OnlyContinentalCrustHasATerrane()
     {
         var state = GeneratePostOnset(77);
 
         for (var i = 0; i < state.CellCount; i++)
         {
-            if (state.HeightMap[i] <= 0)
-                Assert.Equal(0, state.TerraneMap[i]);
+            // Shelves are under water but belong to their continent.
+            Assert.Equal(state.CrustThicknessMap[i] >= 20, state.TerraneMap[i] != 0);
         }
     }
 

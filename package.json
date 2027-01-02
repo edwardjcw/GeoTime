@@ -11,7 +11,8 @@
     "test:watch": "vitest",
     "lint": "npm run typecheck",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.e2e.json",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "realism": "node tools/realism.mjs"
   },
   "repository": {
     "type": "git",

@@ -11,7 +11,8 @@ namespace GeoTime.Core.Proc;
 /// <list type="bullet">
 /// <item>Different plate IDs: leave both cells unchanged (preserve intentional
 /// subduction / rift trenches that happen to sit on the antimeridian).</item>
-/// <item>Same plate, both land or both ocean: average height and crust thickness;
+/// <item>Same plate, shelf next to ocean crust: leave both unchanged.</item>
+/// <item>Same plate, otherwise both land or both ocean: average height and crust thickness;
 /// unify rock age; keep rock type / terrane from the higher-|height| cell when they differ.</item>
 /// <item>Same plate, land/ocean cliff: prefer land continuity — copy height and
 /// crust/rock/terrane attributes from the land cell onto the ocean cell.</item>
@@ -54,6 +55,8 @@ public static class GridSeamSync
 
         if (landA == landB)
         {
+            // A shelf ending at deep sea is a real edge: averaging would mix two kinds of crust.
+            if (Engines.TectonicEngine.IsContinental(state, a) != Engines.TectonicEngine.IsContinental(state, b)) return;
             AverageSameDomain(state, a, b);
             return;
         }

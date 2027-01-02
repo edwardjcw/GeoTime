@@ -127,15 +127,15 @@ describe('Layer Verification — Precipitation Color Mapping', () => {
 });
 
 describe('Layer Verification — Cloud Cover Color Mapping', () => {
-  it('should return dark grey for dry conditions (0 mm/yr)', () => {
+  it('should return dark grey for a clear sky', () => {
     const [r, g, b] = cloudColor(0);
     expect(r).toBe(60);
     expect(g).toBe(60);
     expect(b).toBe(60);
   });
 
-  it('should return white for wet conditions (2500+ mm/yr)', () => {
-    const [r, g, b] = cloudColor(2500);
+  it('should return white for an overcast sky', () => {
+    const [r, g, b] = cloudColor(255);
     expect(r).toBe(255);
     expect(g).toBe(255);
     expect(b).toBe(255);
@@ -424,33 +424,6 @@ describe('Layer Verification — Soil Order Layer', () => {
   });
 });
 
-describe('Layer Verification — Cloud Layer (precip proxy)', () => {
-  it('should produce grey-to-white clouds that match precipitation intensity', { timeout: 15000 }, () => {
-    const { views, atmosphere } = generatePlanet(42);
-
-    atmosphere.tick(-4499, 1);
-
-    const testPoints = [
-      { lat: 5, lon: 0 },    // equatorial ITCZ
-      { lat: 25, lon: 30 },  // subtropical
-      { lat: -60, lon: 0 },  // polar front
-    ];
-
-    for (const pt of testPoints) {
-      const cellIdx = latLonToCell(pt.lat, pt.lon);
-      const precip = views.precipitationMap[cellIdx];
-      const [r, g, b] = cloudColor(precip);
-
-      // Cloud colour is greyscale: R == G == B
-      expect(r).toBe(g);
-      expect(g).toBe(b);
-      // Cloudiness increases with precipitation
-      expect(r).toBeGreaterThanOrEqual(60);
-      expect(r).toBeLessThanOrEqual(255);
-    }
-  });
-});
-
 describe('Layer Verification — All Layers Consistency', () => {
   it('should produce consistent layer data for the same cell across layers', { timeout: 15000 }, () => {
     const { views, atmosphere, vegetation } = generatePlanet(42);
@@ -485,7 +458,7 @@ describe('Layer Verification — All Layers Consistency', () => {
     for (const [r, g, b] of [
       temperatureColor(temp),
       precipitationColor(precip),
-      cloudColor(precip),
+      cloudColor(views.cloudCoverMap[cellIdx] * 255),
       biomassColor(biomass),
     ]) {
       expect(r).toBeGreaterThanOrEqual(0);

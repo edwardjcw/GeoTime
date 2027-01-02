@@ -97,6 +97,50 @@ public static class GridGeometry
         return n;
     }
 
+    /// <summary>Mark every cell within about <paramref name="km"/> of a marked one.</summary>
+    public static void Widen(bool[] cells, int gs, double km)
+    {
+        // Widen north-south row by row, then along each row by the same distance in km.
+        var northKm = Math.PI * EarthRadiusKm / gs;
+        var rows = (int)Math.Ceiling(km / northKm);
+        var wide = new bool[cells.Length];
+        Parallel.For(0, gs, col =>
+        {
+            var until = -1;
+            for (var row = 0; row < gs; row++) Mark(row);
+            until = -1;
+            for (var row = gs - 1; row >= 0; row--) MarkUp(row);
+
+            void Mark(int row)
+            {
+                if (cells[row * gs + col]) until = row + rows;
+                if (until >= row) wide[row * gs + col] = true;
+            }
+            void MarkUp(int row)
+            {
+                if (cells[row * gs + col]) until = gs - 1 - row + rows;
+                if (until >= gs - 1 - row) wide[row * gs + col] = true;
+            }
+        });
+        Parallel.For(0, gs, row =>
+        {
+            var cols = Math.Min(gs / 2, (int)Math.Ceiling(km / (2 * northKm * RowWeight(row, gs))));
+            int start = row * gs, left = int.MinValue / 2;
+            // Twice round, so that the reach also crosses the date line.
+            for (var k = 0; k < 2 * gs; k++)
+            {
+                if (wide[start + k % gs]) left = k;
+                cells[start + k % gs] = k - left <= cols;
+            }
+            var right = int.MaxValue / 2;
+            for (var k = 2 * gs - 1; k >= 0; k--)
+            {
+                if (wide[start + k % gs]) right = k;
+                if (k < gs && right - k <= cols) cells[start + k] = true;
+            }
+        });
+    }
+
     public static double GreatCircleDeg(double lat1, double lon1, double lat2, double lon2)
         => CrossSectionEngine.CentralAngle(lat1, lon1, lat2, lon2) / Deg2Rad;
 }

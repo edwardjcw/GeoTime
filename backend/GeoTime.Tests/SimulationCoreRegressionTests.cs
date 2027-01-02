@@ -278,11 +278,28 @@ public class SimulationCoreRegressionTests
     }
 
     [Fact]
+    public void CloudsCoverStormTracksAndPolesButNotDeserts()
+    {
+        // Mean sea-level climate of each belt, with the cover that satellites see there.
+        Assert.InRange(WeatherEngine.CloudCover(27, 1900), 0.6, 0.85); // equator: 0.7
+        Assert.InRange(WeatherEngine.CloudCover(23, 700), 0.4, 0.65);  // subtropical sea: 0.55
+        Assert.InRange(WeatherEngine.CloudCover(10, 900), 0.7, 0.9);   // storm tracks: 0.8
+        Assert.InRange(WeatherEngine.CloudCover(-15, 250), 0.6, 0.95); // polar: 0.7
+        Assert.InRange(WeatherEngine.CloudCover(27, 50), 0.15, 0.3);   // Sahara: 0.2
+    }
+
+    [Fact]
     public void ZonalPrecipitation_HasWetAndDryBelts()
     {
         double Belt(int from, int to) => Enumerable.Range(from, to - from).Average(l => WeatherEngine.ZonalPrecipitation(l));
-        Assert.True(Belt(0, 8) > 2 * Belt(20, 33));
-        Assert.True(Belt(42, 55) > 1.5 * Belt(20, 33));
+        // Observed zonal means (GPCP): about 1900, 700 and 900 mm/yr, and 980 over the globe.
+        Assert.InRange(Belt(0, 8), 1500, 2000);
+        Assert.InRange(Belt(20, 33), 600, 850);
+        Assert.InRange(Belt(42, 55), 800, 1000);
+        Assert.True(Belt(42, 55) > 1.1 * Belt(20, 33));
+        var globe = Enumerable.Range(0, 90).Sum(l => WeatherEngine.ZonalPrecipitation(l + 0.5) * Math.Cos((l + 0.5) * Math.PI / 180))
+                    / Enumerable.Range(0, 90).Sum(l => Math.Cos((l + 0.5) * Math.PI / 180));
+        Assert.InRange(globe, 850, 1060);
         Assert.True(Belt(42, 55) > 2 * Belt(75, 90));
         for (var lat = -90.0; lat < 90; lat += 0.5)
             Assert.True(Math.Abs(WeatherEngine.ZonalPrecipitation(lat + 0.5) - WeatherEngine.ZonalPrecipitation(lat)) < 120, $"jump at {lat}");

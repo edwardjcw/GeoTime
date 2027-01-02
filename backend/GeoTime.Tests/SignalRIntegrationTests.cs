@@ -110,9 +110,8 @@ public class SignalRIntegrationTests(WebApplicationFactory<GeoTime.Api.Program> 
 
         Assert.True(gotBundle, "Should receive StateBundleData after advance");
         var data = await tcs.Task;
-        // Bundle = 3 float arrays × cellCount floats × 4 bytes
         const int cc = GeoTime.Core.Models.GridConstants.CELL_COUNT;
-        Assert.Equal(cc * sizeof(float) * 3, data.Length);
+        Assert.Equal(GeoTime.Api.StateBundle.ByteLength(cc), data.Length);
     }
 
     [Fact]
@@ -140,7 +139,7 @@ public class SignalRIntegrationTests(WebApplicationFactory<GeoTime.Api.Program> 
         Assert.True(gotBundle, "Should receive StateBundleData from RequestStateBundleBinary");
         const int cc = GeoTime.Core.Models.GridConstants.CELL_COUNT;
         var bundleData = await tcs.Task;
-        Assert.Equal(cc * sizeof(float) * 3, bundleData.Length);
+        Assert.Equal(GeoTime.Api.StateBundle.ByteLength(cc), bundleData.Length);
     }
 
     [Fact]

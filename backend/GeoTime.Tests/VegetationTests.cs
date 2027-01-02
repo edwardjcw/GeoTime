@@ -18,12 +18,34 @@ public class VegetationTests
         Assert.True(npp <= 3000);
     }
 
+    [Theory]
+    [InlineData(27, 3000, 35, 40)] // rainforest
+    [InlineData(0, 700, 4, 15)]    // boreal forest
+    [InlineData(-8, 300, 0.1, 3)]  // tundra
+    [InlineData(25, 80, 0, 1.5)]   // desert
+    public void StandingBiomass_FollowsClimate(double temp, double precip, double least, double most)
+        => Assert.InRange(VegetationEngine.StandingBiomass(VegetationEngine.ComputeNPP(temp, precip), 1, 0.21), least, most);
+
     [Fact]
-    public void NppToBiomassRate_ScalesLinearly()
+    public void PlantsNeedSoilAndOxygen()
     {
-        var r1 = VegetationEngine.NppToBiomassRate(1000);
-        var r2 = VegetationEngine.NppToBiomassRate(2000);
-        Assert.True(r2 > r1);
+        Assert.Equal(0, VegetationEngine.StandingBiomass(2000, 0, 0.21));
+        Assert.Equal(0, VegetationEngine.StandingBiomass(2000, 1, 0.01));
+        Assert.InRange(VegetationEngine.StandingBiomass(2000, 1, 0.04), 1, 0.6 * VegetationEngine.StandingBiomass(2000, 1, 0.21));
+
+        var state = new GeoTime.Core.Models.SimulationState(8);
+        Array.Fill(state.HeightMap, 200f);
+        Array.Fill(state.TemperatureMap, 20f);
+        Array.Fill(state.PrecipitationMap, 1200f);
+        Array.Fill(state.SoilDepthMap, 1f);
+        var air = new GeoTime.Core.Models.AtmosphericComposition { O2 = 1e-6 };
+        var engine = new VegetationEngine(new GeoTime.Core.Kernel.EventBus(), new GeoTime.Core.Kernel.EventLog(), 1, 8);
+        engine.Initialize(state, air);
+        engine.Tick(-3000, 1);
+        Assert.All(state.BiomassMap, b => Assert.Equal(0f, b));
+        air.O2 = 0.1;
+        engine.Tick(-1000, 1);
+        Assert.All(state.BiomassMap, b => Assert.True(b > 5));
     }
 
     [Fact]

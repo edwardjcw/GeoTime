@@ -336,34 +336,61 @@ export async function getCrossSection(
   return post('/api/crosssection', { points });
 }
 
-// ── State Bundle (height + temperature + precipitation in one round-trip) ────
+// ── State Bundle (everything the globe draws, in one round-trip) ─────────────
 
-/** Decoded state bundle returned by the /api/state/bundle/binary endpoint. */
+/** Decoded response of /api/state/bundle/binary. All maps are row-major, one value per cell. */
 export interface StateBundle {
   heightMap: Float32Array;
   temperatureMap: Float32Array;
   precipitationMap: Float32Array;
+  /** Plant mass; 255 is 40 kg/m². */
+  biomass: Uint8Array;
+  /** Ice on land; 255 is 50 m or more. */
+  landIce: Uint8Array;
+  /** RockType of the surface. */
+  rockType: Uint8Array;
+  /** Soil depth; 255 is 2 m or more. */
+  soil: Uint8Array;
+  /** Share of the sky under cloud; 255 is all of it. */
+  cloudCover: Uint8Array;
+  /** Discharge of the river in each cell: 40 steps per factor of ten, from 1 m³/s. */
+  riverFlow: Uint8Array;
+  /** Neighbour it flows to, 0 to 8 by row from the north-west; 255 for none. */
+  riverDirection: Uint8Array;
+  /** Lake depth in metres, at most 255. */
+  lakeDepth: Uint8Array;
+  /** Share of oxygen in the air (0-1). */
+  oxygen: number;
 }
 
 /**
- * Fetch height, temperature, and precipitation maps in a single HTTP request.
- *
- * The response is raw float32 bytes with layout:
- *   [heightMap bytes | temperatureMap bytes | precipitationMap bytes]
- * Each array occupies exactly cellCount * 4 bytes.
+ * Fetch the state bundle. Layout: the three float32 maps, the eight byte maps, then oxygen as float32,
+ * in the order of {@link StateBundle}.
  *
  * @param cellCount - Total number of grid cells (gridSize × gridSize).
  */
 export async function getStateBundle(cellCount: number, signal?: AbortSignal): Promise<StateBundle> {
   const buf = await getBinary('/api/state/bundle/binary', signal);
   const floatBytes = cellCount * Float32Array.BYTES_PER_ELEMENT;
-  if (buf.byteLength !== floatBytes * 3) {
-    throw new Error(`State bundle is ${buf.byteLength} bytes, expected ${floatBytes * 3}`);
+  const expected = floatBytes * 3 + cellCount * 8 + 4;
+  if (buf.byteLength !== expected) {
+    throw new Error(`State bundle is ${buf.byteLength} bytes, expected ${expected}`);
   }
+  const floats = (index: number) => new Float32Array(buf, floatBytes * index, cellCount);
+  const bytes = (index: number) => new Uint8Array(buf, floatBytes * 3 + cellCount * index, cellCount);
   return {
-    heightMap:       new Float32Array(buf, 0,            cellCount),
-    temperatureMap:  new Float32Array(buf, floatBytes,   cellCount),
-    precipitationMap: new Float32Array(buf, floatBytes * 2, cellCount),
+    heightMap: floats(0),
+    temperatureMap: floats(1),
+    precipitationMap: floats(2),
+    biomass: bytes(0),
+    landIce: bytes(1),
+    rockType: bytes(2),
+    soil: bytes(3),
+    cloudCover: bytes(4),
+    riverFlow: bytes(5),
+    riverDirection: bytes(6),
+    lakeDepth: bytes(7),
+    oxygen: new DataView(buf).getFloat32(expected - 4, true),
   };
 }
 
