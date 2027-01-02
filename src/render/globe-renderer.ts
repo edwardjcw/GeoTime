@@ -8,6 +8,7 @@ import type { StateBundle } from '../api/backend-client';
 import { groundColors } from './ground-colors';
 import { createIcosphere, icosphereRadius } from './icosphere';
 import { displacementGlsl, globeFragmentShader, globeVertexShader } from './shaders/globe';
+import { Sky, skyQuality } from './sky';
 
 // ─── Event-layer overlay shaders (Phase D6) ──────────────────────────────────
 
@@ -203,6 +204,7 @@ export class GlobeRenderer {
   private eventLayerTexture: THREE.DataTexture | null = null;
 
   private groundTexture: THREE.DataTexture;
+  private readonly sky: Sky;
 
   private triangleCount: number;
   private _isFirstPerson = false;
@@ -244,7 +246,8 @@ export class GlobeRenderer {
       preserveDrawingBuffer: true,
     });
     this.renderer.domElement.dataset.testid = 'globe-canvas';
-    this.renderer.setPixelRatio(window.devicePixelRatio);
+    const quality = skyQuality(this.getWebGLRendererInfo());
+    this.renderer.setPixelRatio(window.devicePixelRatio * quality.resolution);
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(this.renderer.domElement);
 
@@ -293,12 +296,14 @@ export class GlobeRenderer {
     );
     this.groundTexture.needsUpdate = true;
 
+    this.sky = new Sky(this.scene, SUN_DIRECTION, quality);
+
     // ── Globe ShaderMaterial ──────────────────────────────────────────────
     this.globeMaterial = new THREE.ShaderMaterial({
       uniforms: {
         uHeightMap: this.heightUniform,
         uDisplacementScale: { value: DISPLACEMENT_SCALE },
-        uSunDirection: { value: SUN_DIRECTION },
+        ...this.sky.uniforms,
         uReliefStrength: { value: RELIEF_STRENGTH },
         uGround: { value: this.groundTexture },
       },
@@ -474,6 +479,8 @@ export class GlobeRenderer {
     this.camera.far = nowFP ? FIRST_PERSON_FAR : ORBIT_FAR;
     this.camera.updateProjectionMatrix();
 
+    this.sky.setDataShown([this.plateMesh, this.biomeMesh, this.eventLayerMesh].some((m) => m?.visible));
+    this.sky.update(this.renderer);
     this.renderer.render(this.scene, this.camera);
 
     // Wind particle animation overlay (runs after WebGL render so particles sit on top)
@@ -632,7 +639,8 @@ export class GlobeRenderer {
   }
 
   /**
-   * Colour the ground of the plain terrain view from climate, rock, soil, plants and ice.
+   * Colour the ground of the plain terrain view from climate, rock, soil, plants and ice, and
+   * spread clouds over it.
    * @param gridSize - Width/height of the square grid.
    */
   updateGround(state: StateBundle, gridSize: number): void {
@@ -645,6 +653,12 @@ export class GlobeRenderer {
     this.groundTexture.flipY = true;
     this.groundTexture.needsUpdate = true;
     this.globeMaterial.uniforms.uGround.value = this.groundTexture;
+    this.sky.setCloudCover(state.cloudCover, gridSize);
+  }
+
+  /** Switch clouds on or off. They also step aside while a data overlay is showing. */
+  setCloudsVisible(visible: boolean): void {
+    this.sky.setCloudsVisible(visible);
   }
 
   /** Show or hide the plate overlay. */
@@ -805,6 +819,7 @@ export class GlobeRenderer {
     this.eventLayerTexture?.dispose();
     this.eventLayerMaterial?.dispose();
     this.groundTexture.dispose();
+    this.sky.dispose();
     this.scene.clear();
 
     if (this._windCanvas) {

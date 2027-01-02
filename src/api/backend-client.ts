@@ -351,12 +351,14 @@ export interface StateBundle {
   rockType: Uint8Array;
   /** Soil depth; 255 is 2 m or more. */
   soil: Uint8Array;
+  /** Share of the sky under cloud; 255 is all of it. */
+  cloudCover: Uint8Array;
   /** Share of oxygen in the air (0-1). */
   oxygen: number;
 }
 
 /**
- * Fetch the state bundle. Layout: the three float32 maps, the four byte maps, then oxygen as float32,
+ * Fetch the state bundle. Layout: the three float32 maps, the five byte maps, then oxygen as float32,
  * in the order of {@link StateBundle}.
  *
  * @param cellCount - Total number of grid cells (gridSize × gridSize).
@@ -364,7 +366,7 @@ export interface StateBundle {
 export async function getStateBundle(cellCount: number, signal?: AbortSignal): Promise<StateBundle> {
   const buf = await getBinary('/api/state/bundle/binary', signal);
   const floatBytes = cellCount * Float32Array.BYTES_PER_ELEMENT;
-  const expected = floatBytes * 3 + cellCount * 4 + 4;
+  const expected = floatBytes * 3 + cellCount * 5 + 4;
   if (buf.byteLength !== expected) {
     throw new Error(`State bundle is ${buf.byteLength} bytes, expected ${expected}`);
   }
@@ -378,6 +380,7 @@ export async function getStateBundle(cellCount: number, signal?: AbortSignal): P
     landIce: bytes(1),
     rockType: bytes(2),
     soil: bytes(3),
+    cloudCover: bytes(4),
     oxygen: new DataView(buf).getFloat32(expected - 4, true),
   };
 }

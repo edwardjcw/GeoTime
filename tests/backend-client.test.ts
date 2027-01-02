@@ -71,19 +71,20 @@ describe('map fetching', () => {
 
   it('rejects a state bundle of the wrong size', async () => {
     mockFetch(() => new Response(new ArrayBuffer(12)));
-    await expect(getStateBundle(4)).rejects.toThrow(/expected 68/);
+    await expect(getStateBundle(4)).rejects.toThrow(/expected 72/);
   });
 
   it('decodes every part of a state bundle', async () => {
-    const buf = new ArrayBuffer(68);
+    const buf = new ArrayBuffer(72);
     new Float32Array(buf, 0, 12).set([1, 2, 3, 4, 10, 20, 30, 40, 100, 200, 300, 400]);
-    new Uint8Array(buf, 48, 16).set([...Array(16).keys()]);
-    new DataView(buf).setFloat32(64, 0.25, true);
+    new Uint8Array(buf, 48, 20).set([...Array(20).keys()]);
+    new DataView(buf).setFloat32(68, 0.25, true);
     mockFetch(() => new Response(buf));
     const bundle = await getStateBundle(4);
     expect([...bundle.temperatureMap]).toEqual([10, 20, 30, 40]);
     expect([...bundle.biomass, ...bundle.landIce]).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
     expect([...bundle.rockType, ...bundle.soil]).toEqual([8, 9, 10, 11, 12, 13, 14, 15]);
+    expect([...bundle.cloudCover]).toEqual([16, 17, 18, 19]);
     expect(bundle.oxygen).toBe(0.25);
   });
 });

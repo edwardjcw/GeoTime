@@ -124,9 +124,9 @@ export function precipitationColor(p: number): [number, number, number] {
   ];
 }
 
-/** Cloud proxy — precipitation scaled to white/grey cloud appearance. */
-export function cloudColor(p: number): [number, number, number] {
-  const f = Math.min(1, p / 2500);
+/** Cloud cover (0 clear to 255 overcast) as grey to white. */
+export function cloudColor(cover: number): [number, number, number] {
+  const f = Math.min(1, cover / 255);
   const v = Math.round(60 + f * 195);
   return [v, v, v];
 }

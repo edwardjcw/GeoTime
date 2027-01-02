@@ -42,6 +42,17 @@ public sealed class WeatherEngine(int gridSize)
             + 350 * Math.Exp(-Math.Pow((absLat - 47) / 13, 2));
     }
 
+    /// <summary>
+    /// Share of the sky under cloud (0-1). Clouds follow relative humidity: the rain a place gets
+    /// against what its air could evaporate (Holland, 1978). Satellites see about 0.7 along the equator
+    /// and the storm tracks, 0.5 over subtropical seas and 0.2 over deserts.
+    /// </summary>
+    public static double CloudCover(double tempC, double precipMm)
+    {
+        var evaporable = 1.2e10 * Math.Exp(-4620 / Math.Max(150, tempC + 273.15)); // mm/yr
+        return 0.2 + 0.75 * (1 - Math.Exp(-2 * Math.Max(0, precipMm) / evaporable));
+    }
+
     /// <summary>Cold air holds less water.</summary>
     private static double TemperatureFactor(double tempC)
         => Math.Clamp(0.25 + 0.75 * (tempC + 20) / 40, 0.15, 1.3);
@@ -109,7 +120,7 @@ public sealed class WeatherEngine(int gridSize)
                     if (precip > 10) local.precipCells++;
 
                     state.CloudTypeMap[i] = (byte)AssignCloud(temp, precip, moisture, absLat);
-                    state.CloudCoverMap[i] = (float)Math.Clamp(moisture * 0.6 + precip / 5000, 0, 1);
+                    state.CloudCoverMap[i] = (float)CloudCover(temp, precip);
                 }
                 return local;
             },

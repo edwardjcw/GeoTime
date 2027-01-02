@@ -415,11 +415,12 @@ function logLayerMapStats(layer: string, stats: MapStats): void {
 /** Return the cached map if there is one, else fetch it. */
 async function loadLayerMap(
   layer: string,
-  cached: Float32Array | undefined,
-  fetchMap: (signal?: AbortSignal) => Promise<Float32Array>,
+  cached: Float32Array | Uint8Array | undefined,
+  fetchMap: (signal?: AbortSignal) => Promise<Float32Array | Uint8Array>,
   signal?: AbortSignal,
 ): Promise<Float32Array> {
-  const data = cached ?? await fetchMap(signal);
+  const loaded = cached ?? await fetchMap(signal);
+  const data = loaded instanceof Float32Array ? loaded : Float32Array.from(loaded);
   logLayerMapStats(layer, computeMapStats(data));
   return data;
 }
@@ -447,11 +448,11 @@ const LAYER_LEGENDS: Record<string, { title: string; items: Array<{ color: strin
     ],
   },
   clouds: {
-    title: 'Cloud Cover (proxy)',
+    title: 'Cloud Cover',
     items: [
-      { color: 'rgb(60,60,60)',   label: 'Clear / dry' },
+      { color: 'rgb(60,60,60)',   label: 'Clear' },
       { color: 'rgb(150,150,150)', label: 'Partly cloudy' },
-      { color: 'rgb(255,255,255)', label: 'Overcast / wet' },
+      { color: 'rgb(255,255,255)', label: 'Overcast' },
     ],
   },
   biomass: {
@@ -648,8 +649,8 @@ async function refreshEventLayerTypes(): Promise<void> {
 
 /** Data overlays that colour a single scalar field. */
 const SCALAR_LAYERS: Record<string, {
-  cached?: 'heightMap' | 'temperatureMap' | 'precipitationMap';
-  fetchMap: (signal?: AbortSignal) => Promise<Float32Array>;
+  cached?: 'heightMap' | 'temperatureMap' | 'precipitationMap' | 'cloudCover';
+  fetchMap: (signal?: AbortSignal) => Promise<Float32Array | Uint8Array>;
   toRgba: (data: Float32Array) => Uint8Array;
 }> = {
   temperature: {
@@ -663,9 +664,9 @@ const SCALAR_LAYERS: Record<string, {
     toRgba: (d) => buildScalarLayerRgba(d, precipitationColor, 0, 2500, 180),
   },
   clouds: {
-    cached: 'precipitationMap',
-    fetchMap: api.getPrecipitationMap,
-    toRgba: (d) => buildScalarLayerRgba(d, cloudColor, 0, 2500, 160),
+    cached: 'cloudCover',
+    fetchMap: async (signal) => (await api.getStateBundle(GRID_SIZE * GRID_SIZE, signal)).cloudCover,
+    toRgba: (d) => buildScalarLayerRgba(d, cloudColor, 0, 255, 160),
   },
   biomass: {
     fetchMap: api.getBiomassMap,
@@ -843,6 +844,8 @@ shell.onWeatherMonthChange(async (month: number) => {
     if (isLatest()) reportError('Weather month change failed:', err);
   }
 });
+
+shell.onCloudsToggle((visible) => renderer.setCloudsVisible(visible));
 
 // Wind map toggle
 shell.onWindToggle((active: boolean) => {

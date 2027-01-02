@@ -11,6 +11,9 @@ vi.mock('three', async (importActual) => {
     domElement = document.createElement('canvas');
     setPixelRatio() {}
     setSize() {}
+    getContext() { return { getExtension: () => null }; }
+    getRenderTarget() { return null; }
+    setRenderTarget() {}
     render() {}
     dispose() {}
   }
@@ -26,7 +29,9 @@ const heights = (value: number) => new Float32Array(GRID * GRID).fill(value);
 
 function meshes(globe: InstanceType<typeof GlobeRenderer>): THREE.Mesh[] {
   const scene = (globe as unknown as { scene: THREE.Scene }).scene;
-  return scene.children.filter((c): c is THREE.Mesh => c instanceof THREE.Mesh);
+  // The sky has its own tests.
+  return scene.children.filter((c): c is THREE.Mesh => c instanceof THREE.Mesh
+    && 'uHeightMap' in (c.material as THREE.ShaderMaterial).uniforms);
 }
 
 describe('GlobeRenderer', () => {
@@ -71,7 +76,7 @@ describe('GlobeRenderer', () => {
       heightMap: heights(100),
       temperatureMap: new Float32Array(n).fill(25), precipitationMap: new Float32Array(n).fill(2000),
       biomass: new Uint8Array(n).fill(255), landIce: new Uint8Array(n), rockType: new Uint8Array(n),
-      soil: new Uint8Array(n).fill(255), oxygen: 0.2,
+      soil: new Uint8Array(n).fill(255), cloudCover: new Uint8Array(n).fill(128), oxygen: 0.2,
     };
     const terrain = meshes(globe)[0].material as THREE.ShaderMaterial;
     const old = terrain.uniforms.uGround.value as THREE.DataTexture;
@@ -98,7 +103,7 @@ describe('GlobeRenderer', () => {
       const owned: Array<THREE.EventDispatcher<{ dispose: object }>> = [mesh.geometry, material];
       if (material instanceof THREE.ShaderMaterial) {
         for (const u of Object.values(material.uniforms)) {
-          if (u.value instanceof THREE.Texture) owned.push(u.value);
+          if (u.value instanceof THREE.Texture && !u.value.isRenderTargetTexture) owned.push(u.value);
         }
       }
       for (const o of owned) {

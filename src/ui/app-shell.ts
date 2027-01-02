@@ -157,6 +157,7 @@ export class AppShell {
   private rateChangeCb: ((rate: number) => void) | null = null;
   private drawModeCb: (() => void) | null = null;
   private labelToggleCb: ((visible: boolean) => void) | null = null;
+  private cloudsToggleCb: ((visible: boolean) => void) | null = null;
   private exportPngCb: (() => void) | null = null;
   private closeCrossSectionCb: (() => void) | null = null;
   private inspectClickCb: ((x: number, y: number) => void) | null = null;
@@ -967,6 +968,17 @@ export class AppShell {
     });
     layerGroup.appendChild(this._eventLayerSelect);
 
+    // ── Clouds of the plain view (the 'clouds' overlay above shows the data) ──
+    const sky = document.createElement('label');
+    Object.assign(sky.style, { display: 'flex', alignItems: 'center', gap: '6px', marginTop: '4px', cursor: 'pointer' });
+    const skyBox = document.createElement('input');
+    skyBox.type = 'checkbox';
+    skyBox.checked = true;
+    skyBox.dataset.testid = 'show-clouds';
+    skyBox.addEventListener('change', () => this.cloudsToggleCb?.(skyBox.checked));
+    sky.append(skyBox, 'Show clouds in the sky');
+    layerGroup.appendChild(sky);
+
     this.sidebar.appendChild(layerGroup);
 
     this.root.appendChild(this.sidebar);
@@ -1351,6 +1363,11 @@ export class AppShell {
 
   onDrawMode(cb: () => void): void {
     this.drawModeCb = cb;
+  }
+
+  /** The switch for clouds in the plain view. */
+  onCloudsToggle(cb: (visible: boolean) => void): void {
+    this.cloudsToggleCb = cb;
   }
 
   onLabelToggle(cb: (visible: boolean) => void): void {
@@ -2390,6 +2407,7 @@ export class AppShell {
     this.rateChangeCb = null;
     this.drawModeCb = null;
     this.labelToggleCb = null;
+    this.cloudsToggleCb = null;
     this.exportPngCb = null;
     this.closeCrossSectionCb = null;
     this.inspectClickCb = null;

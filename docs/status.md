@@ -1,5 +1,33 @@
 # GeoTime — docs/status.md
 
+## Visual Realism R5: Sea, Sky and Clouds (2027-01-02)
+
+The planet has air, clouds, a sea with depth and sun glitter, and stars.
+
+### Changed behaviour
+
+- **Air** (`shaders/atmosphere.ts`, `sky.ts`): sunlight scattered once by gas and haze, worked out along each line of sight. It gives the blue rim, the haze towards the horizon, warm light at the day-night line and a real sky in first-person view. The air is drawn as tall against the planet as the mountains are (about 6 times true scale), and its depth is that of today's Earth at every age.
+- **Sea** (`shaders/globe.ts`): water absorbs red within metres and blue after about a hundred, so shallow banks are turquoise and deep basins dark blue. Sun glitter follows the wave slopes that Cox and Munk (1954) measured for a 7 m/s wind. The sea mirrors more at grazing angles.
+- **Cloud cover** (`WeatherEngine.CloudCover`): follows from rain against what the air could evaporate. Before, it came from rain alone, which left cold, damp places clear. The belts match what satellites see: about 0.7 at the equator, 0.55 over subtropical seas, 0.8 in the storm tracks, 0.2 in deserts.
+- **Cloud picture** (`shaders/clouds.ts`): the simulated cover decides how much of each place is clouded. The shapes and the spirals of the storms are decoration. Clouds shade the ground.
+- **Switch**: "Show clouds in the sky" in the sidebar, on by default. Clouds also hide while a data overlay shows.
+- **Cloud overlay** shows the simulated cover instead of rain.
+- **State bundle**: a fifth byte map, cloud cover, after soil. It is 256 KB larger.
+- **Software renderers** (CI) draw at 60% resolution with a simpler sky. At full resolution a frame took about three times as long as before.
+
+### Proof
+
+Backend 616/616 on the CPU, Vitest 515 tests, type check clean. One Vitest case, the eruption loop of the old client-side tectonic engine, can pass its 15 s limit when the computer is busy. The RTX 2070 holds 60 FPS at 1400 x 1000.
+
+### Risks and open points
+
+- Clouds do not drift.
+- The air does not change with the age of the planet.
+
+### Unreal impact
+
+Unreal does not read the state bundle. It receives the new cloud cover map, but none of the new drawing.
+
 ## Visual Realism R4: Climate Colours, and Volcanic Islands (2027-01-01)
 
 Land now takes its colour from the simulated climate, rock, soil, plants and ice, and mantle plumes build island chains. Images: [`images/r4-eras.png`](images/r4-eras.png) (three planets, 3 Ga ago to today) and [`images/plume-islands.png`](images/plume-islands.png).
@@ -45,7 +73,6 @@ Two existing tests changed. The crust balance test uses 4 Ma steps instead of 10
 - Plumes still add crust. On a 96 grid, 2 Ga of history ends with 1.00 and 1.16 times the starting crust (seeds 42 and 7), against 0.83 and 0.84 without plumes.
 - Land is mostly the same brightness before oxygen rises.
 - Plants do not yet slow erosion.
-- Sea colour, sky and clouds are still the old ones (R5).
 
 ### Unreal impact
 

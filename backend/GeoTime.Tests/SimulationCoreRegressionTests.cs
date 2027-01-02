@@ -278,6 +278,17 @@ public class SimulationCoreRegressionTests
     }
 
     [Fact]
+    public void CloudsCoverStormTracksAndPolesButNotDeserts()
+    {
+        // Mean sea-level climate of each belt, with the cover that satellites see there.
+        Assert.InRange(WeatherEngine.CloudCover(27, 1900), 0.6, 0.85); // equator: 0.7
+        Assert.InRange(WeatherEngine.CloudCover(23, 700), 0.4, 0.65);  // subtropical sea: 0.55
+        Assert.InRange(WeatherEngine.CloudCover(10, 900), 0.7, 0.9);   // storm tracks: 0.8
+        Assert.InRange(WeatherEngine.CloudCover(-15, 250), 0.6, 0.95); // polar: 0.7
+        Assert.InRange(WeatherEngine.CloudCover(27, 50), 0.15, 0.3);   // Sahara: 0.2
+    }
+
+    [Fact]
     public void ZonalPrecipitation_HasWetAndDryBelts()
     {
         double Belt(int from, int to) => Enumerable.Range(from, to - from).Average(l => WeatherEngine.ZonalPrecipitation(l));

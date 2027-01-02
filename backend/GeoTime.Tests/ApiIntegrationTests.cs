@@ -477,7 +477,7 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<GeoTime.A
 
         // GeoTime uses a 512×512 grid (GridConstants.CELL_COUNT = 262_144)
         const int cc = GeoTime.Core.Models.GridConstants.CELL_COUNT;
-        Assert.Equal(cc * 16 + 4, bytes.Length);
+        Assert.Equal(cc * 17 + 4, bytes.Length);
     }
 
     // ── Compute Info Endpoint (Rec 5-6) ──────────────────────────────────────
