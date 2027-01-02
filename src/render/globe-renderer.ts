@@ -6,6 +6,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { StateBundle } from '../api/backend-client';
 import { groundColors } from './ground-colors';
+import { landforms, waters } from './landforms';
 import { DISPLACEMENT_SCALE, ViewMesh } from './view-mesh';
 import { globeFragmentShader, globeVertexShader } from './shaders/globe';
 import { displacementGlsl, gridUvGlsl } from './shaders/terrain';
@@ -29,10 +30,8 @@ function graphicsName(): string {
   return name;
 }
 
-/** Rivers and lakes as the terrain shader reads them: flow, direction and lake depth of each cell. */
-function waterTexture(flow: Uint8Array, direction: Uint8Array, lake: Uint8Array, size: number): THREE.DataTexture {
-  const rgba = new Uint8Array(size * size * 4);
-  for (let i = 0; i < size * size; i++) rgba.set([flow[i], direction[i], lake[i], 255], i * 4);
+/** Four bytes per cell, for shaders that read whole cells. */
+function cellTexture(rgba: Uint8Array, size: number): THREE.DataTexture {
   const texture = new THREE.DataTexture(rgba, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
   texture.flipY = true;
   texture.needsUpdate = true;
@@ -222,7 +221,8 @@ export class GlobeRenderer {
   private eventLayerTexture: THREE.DataTexture | null = null;
 
   private groundTexture: THREE.DataTexture;
-  private waterTexture = waterTexture(new Uint8Array(1), new Uint8Array([255]), new Uint8Array(1), 1);
+  private waterTexture = cellTexture(new Uint8Array([0, 255, 0, 255]), 1);
+  private landTexture = cellTexture(new Uint8Array([128, 0, 0, 255]), 1);
   private readonly sky: Sky;
   private readonly view: ViewMesh;
 
@@ -317,6 +317,8 @@ export class GlobeRenderer {
     this.groundTexture.needsUpdate = true;
 
     this.view = new ViewMesh(quality.rings, quality.spokes, this.heightUniform, quality.finest);
+    this.view.uniforms.uWater.value = this.waterTexture;
+    this.view.uniforms.uLand.value = this.landTexture;
     this.sky = new Sky(this.scene, SUN_DIRECTION, quality, this.view.uniforms);
 
     // ── Globe ShaderMaterial ──────────────────────────────────────────────
@@ -326,7 +328,6 @@ export class GlobeRenderer {
         ...this.sky.uniforms,
         uReliefStrength: { value: RELIEF_STRENGTH },
         uGround: { value: this.groundTexture },
-        uWater: { value: this.waterTexture },
       },
       vertexShader: globeVertexShader,
       fragmentShader: globeFragmentShader,
@@ -489,7 +490,7 @@ export class GlobeRenderer {
     this.view.uniforms.uPixelAngle.value =
       (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))) / Math.max(1, this.renderer.domElement.height);
     this.sky.setDataShown([this.plateMesh, this.biomeMesh, this.eventLayerMesh].some((m) => m?.visible));
-    this.sky.update(this.renderer);
+    this.sky.update(this.renderer, this.camera.position.length() - 1, performance.now() / 1000);
     this.renderer.render(this.scene, this.camera);
 
     // Wind particle animation overlay (runs after WebGL render so particles sit on top)
@@ -661,10 +662,13 @@ export class GlobeRenderer {
     this.groundTexture.flipY = true;
     this.groundTexture.needsUpdate = true;
     this.globeMaterial.uniforms.uGround.value = this.groundTexture;
+    const land = landforms(state), water = waters(state);
     this.waterTexture.dispose();
-    this.waterTexture = waterTexture(state.riverFlow, state.riverDirection, state.lakeDepth, gridSize);
-    this.globeMaterial.uniforms.uWater.value = this.waterTexture;
-    this.sky.setCloudCover(state.cloudCover, gridSize);
+    this.landTexture.dispose();
+    this.view.uniforms.uWater.value = this.waterTexture = cellTexture(water, gridSize);
+    this.view.uniforms.uLand.value = this.landTexture = cellTexture(land, gridSize);
+    this.view.setLand(land, water, state.pattern);
+    this.sky.setWeather(state, gridSize);
   }
 
   /** Switch clouds on or off. They also step aside while a data overlay is showing. */
@@ -829,6 +833,7 @@ export class GlobeRenderer {
     this.eventLayerMaterial?.dispose();
     this.groundTexture.dispose();
     this.waterTexture.dispose();
+    this.landTexture.dispose();
     this.sky.dispose();
     this.scene.clear();
 

@@ -11,9 +11,14 @@ namespace GeoTime.Core.Engines;
 public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
 {
     private const double S0 = 1361;
-    private const double LAMBDA = 3.0;
-    private const double CO2_DOUBLING_FORCING = 3.7; // W/m2
-    private const double CO2_REF = 280;
+    /// <summary>Warming (°C) per W/m² of extra heat: 3 °C for a doubling of CO₂.</summary>
+    internal const double WarmingPerWatt = 3.0 / 3.7;
+    /// <summary>Gas levels (share of today's air) at which the temperature profile below holds.</summary>
+    private const double CO2_REF = 280e-6, CH4_REF = 0.7e-6;
+    /// <summary>Share of sunlight that a planet like this sends back to space.</summary>
+    private const double PLANETARY_ALBEDO = 0.3;
+    /// <summary>Age of the Sun (Ma).</summary>
+    private const double SUN_AGE_MA = 4570;
     private const double LAPSE_RATE = 6.5;
     private const double ALBEDO_OCEAN = 0.06;
     private const double ALBEDO_LAND = 0.30;
@@ -41,6 +46,16 @@ public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
     private const double WESTERLY_WIND = 8;
     private const double POLAR_WIND = 4;
 
+    // ── Heat carried by ocean currents ───────────────────────────────────────
+    /// <summary>
+    /// Greatest warming or cooling (°C) of the sea against its latitude. Gyres pile warm water up in the
+    /// west of subtropical basins and carry it to the east of subpolar ones, as off Japan and Norway.
+    /// </summary>
+    private const double CURRENT_WARMTH = 6;
+    private const double MIN_BASIN_KM = 2000;
+    /// <summary>Distance (km) over which wind takes on the warmth of the sea, and loses it over land.</summary>
+    private const double MARITIME_REACH_KM = 1000;
+
     private float[]? _diffusionScratch;
 
     /// <summary>
@@ -54,8 +69,7 @@ public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
     {
         var cc = gridSize * gridSize;
         var co2Ppm = atmo.CO2 * 1_000_000;
-        var dT_ghg = co2Ppm > 0 ? LAMBDA * Math.Log(co2Ppm / CO2_REF) / Math.Log(2) : 0;
-        var dT_milan = 2 * Math.Sin(timeMa * 2 * Math.PI / 100);
+        var dT_global = GlobalWarming(timeMa, atmo.CO2, atmo.CH4);
         var alpha = Math.Min(1, deltaMa * 0.5);
         // Uses the ice left by the previous tick, so the feedback acts through time.
         var dT_albedo = AlbedoTemperatureChange(MeanSurfaceAlbedo(state));
@@ -63,14 +77,15 @@ public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
         Parallel.For(0, gridSize, row =>
         {
             var latDeg = GridGeometry.RowLatDeg(row, gridSize);
-            var T_row = SeaLevelTemperature(latDeg) + dT_ghg + dT_milan + dT_albedo;
+            var T_row = SeaLevelTemperature(latDeg) + dT_global + dT_albedo;
+            var currents = CurrentWarmth(state.HeightMap, row);
             // The circulation is zonal, so the wind is the same for the whole row.
             var (u, v) = ZonalWind(latDeg);
             for (var col = 0; col < gridSize; col++)
             {
                 var i = row * gridSize + col;
                 var hKm = Math.Max(0, state.HeightMap[i] / 1000.0);
-                var T_final = T_row - hKm * LAPSE_RATE;
+                var T_final = T_row + currents[col] - hKm * LAPSE_RATE;
                 state.TemperatureMap[i] = (float)(state.TemperatureMap[i] * (1 - alpha) + T_final * alpha);
                 state.WindUMap[i] = (float)u;
                 state.WindVMap[i] = (float)v;
@@ -113,6 +128,78 @@ public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
         };
     }
 
+    /// <summary>Mean of <see cref="SeaLevelTemperature"/> over the globe.</summary>
+    internal const double MeanSeaLevelTemperature = EQUATOR_TEMP - POLE_COOLING / 3;
+
+    /// <summary>
+    /// Sunlight against today's. The Sun brightens as helium gathers in its core: it began at 72%
+    /// (Gough, 1981).
+    /// </summary>
+    public static double SunBrightness(double timeMa) => 1 / (1 - 0.4 * timeMa / SUN_AGE_MA);
+
+    /// <summary>Extra heat (W/m²) from CO₂ against the reference level, good to 5% CO₂ (Byrne and Goldblatt, 2014).</summary>
+    public static double Co2Forcing(double co2)
+    {
+        var x = Math.Log(Math.Max(co2, 1e-7) / CO2_REF);
+        return 5.32 * x + (x > 0 ? 0.39 * x * x : 0);
+    }
+
+    /// <summary>The same for methane: with its square root while scarce, then ever more slowly.</summary>
+    public static double MethaneForcing(double ch4)
+    {
+        const double scarce = 2.5e-6;
+        var little = Math.Min(Math.Max(ch4, 0), scarce);
+        var forcing = 1173 * (Math.Sqrt(little) - Math.Sqrt(CH4_REF)) - 71636 * (little - CH4_REF);
+        if (ch4 <= scarce) return forcing;
+        var x = Math.Log(ch4 / scarce);
+        return forcing + 0.8 * x + 0.2 * x * x;
+    }
+
+    /// <summary>Warming (°C) of the whole planet against today, from the age of the Sun and the gases in the air.</summary>
+    public static double GlobalWarming(double timeMa, double co2, double ch4)
+        => WarmingPerWatt * (S0 / 4 * (1 - PLANETARY_ALBEDO) * (SunBrightness(timeMa) - 1)
+                             + Co2Forcing(co2) + MethaneForcing(ch4));
+
+    /// <summary>
+    /// Warmth (°C) that ocean gyres bring to each cell of a row, over sea and, carried by the wind, over
+    /// land. It only moves heat along the row, so the row's mean is zero.
+    /// </summary>
+    internal double[] CurrentWarmth(float[] height, int row)
+    {
+        var warmth = new double[gridSize];
+        var latDeg = GridGeometry.RowLatDeg(row, gridSize);
+        var absLat = Math.Abs(latDeg);
+        // Subtropical gyres turn one way, subpolar ones the other; they meet near 40 degrees.
+        var gyre = absLat is > 8 and < 72 ? Math.Sin((absLat - 40) / 32 * Math.PI) * (absLat < 40 ? 0.6 : 1) : 0;
+        if (Math.Abs(gyre) < 0.05) return warmth;
+        var cellKm = 2 * Math.PI * GridGeometry.EarthRadiusKm * GridGeometry.RowWeight(row, gridSize) / gridSize;
+        var sea = new bool[gridSize];
+        foreach (var (start, width) in OceanCurrents.Basins(height, gridSize, row, MIN_BASIN_KM / cellKm))
+        {
+            for (var k = 0; k < width; k++)
+            {
+                var col = (start + k) % gridSize;
+                sea[col] = true;
+                // gyre > 0 (subpolar): cold in the west, warm in the east.
+                warmth[col] = CURRENT_WARMTH * gyre * (2 * (k + 0.5) / width - 1);
+            }
+        }
+
+        // The wind brings that air ashore.
+        var step = ZonalWind(latDeg).u >= 0 ? 1 : -1;
+        var keep = Math.Exp(-cellKm / MARITIME_REACH_KM);
+        double air = 0;
+        for (var k = 0; k < 2 * gridSize; k++) // the first lap only finds the starting value
+        {
+            var col = step > 0 ? k % gridSize : gridSize - 1 - k % gridSize;
+            air = sea[col] ? air * keep + warmth[col] * (1 - keep) : air * keep;
+            if (k >= gridSize && !sea[col]) warmth[col] = air;
+        }
+        var mean = warmth.Average();
+        for (var col = 0; col < gridSize; col++) warmth[col] -= mean;
+        return warmth;
+    }
+
     /// <summary>Climatological sea-level temperature (C) before greenhouse and albedo changes.</summary>
     public static double SeaLevelTemperature(double latDeg)
     {
@@ -146,7 +233,7 @@ public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
     public static double AlbedoTemperatureChange(double surfaceAlbedo)
     {
         var forcing = -S0 / 4 * SURFACE_ALBEDO_WEIGHT * (surfaceAlbedo - ALBEDO_REFERENCE);
-        return Math.Clamp(forcing * LAMBDA / CO2_DOUBLING_FORCING, MAX_ALBEDO_COOLING, MAX_ALBEDO_WARMING);
+        return Math.Clamp(forcing * WarmingPerWatt, MAX_ALBEDO_COOLING, MAX_ALBEDO_WARMING);
     }
 
     /// <summary>Area-weighted surface albedo. Ice cover grows smoothly between 0 and -10 C.</summary>

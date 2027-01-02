@@ -58,8 +58,16 @@ public sealed class BiomatterEngine(
     /// <summary>Base marine productivity rate (kg C/m²/Myr).</summary>
     public const double BASE_MARINE_RATE = 0.5;
 
-    /// <summary>CH₄ production per Myr per unit of planet-mean anaerobic activity (fraction/Myr).</summary>
-    public const double CH4_PRODUCTION_RATE = 2e-7;
+    /// <summary>
+    /// CH₄ share of an air without oxygen over a sea full of microbes. Estimates for the early Earth
+    /// run from 100 to 35,000 ppm (Kharecha and others, 2005).
+    /// </summary>
+    public const double CH4_ANOXIC = 1e-3;
+    /// <summary>
+    /// O₂ at which oxidation halves CH₄, and how steeply it falls beyond. This leaves about 7 ppm at 1% O₂
+    /// (Olson and others, 2016) and today's 0.8 ppm at 21%.
+    /// </summary>
+    private const double CH4_OXIDATION_O2 = 1e-5, CH4_OXIDATION_EXPONENT = 0.72;
 
     // ── Oxygen budget ─────────────────────────────────────────────────────────
     // dO₂/dt = burial source − reductant sink(t) − k·√O₂. All inputs are area means, so the
@@ -94,28 +102,15 @@ public sealed class BiomatterEngine(
     /// <summary>Open-ocean cyanobacteria relative to shallow microbial mats.</summary>
     private const double PELAGIC_CYANO_SHARE = 0.05;
 
-    // ── Carbon budget ─────────────────────────────────────────────────────────
-    // dCO₂/dt = outgassing(t) − CO₂·(silicate weathering + biological pump). Removal scales with
-    // CO₂ and with temperature, which is the feedback that keeps the climate stable.
-    // Eruptions add their own CO₂ through the tectonic engine.
-
-    /// <summary>Background volcanic and metamorphic CO₂ outgassing today (fraction/Myr).</summary>
-    public const double CO2_OUTGASSING_RATE = 3e-5;
-
-    /// <summary>Early outgassing in excess of today's, as a multiple, fading over <see cref="OUTGASSING_DECAY_MYR"/>.</summary>
-    private const double EARLY_OUTGASSING_EXCESS = 3;
-    private const double OUTGASSING_DECAY_MYR = 1500;
-
-    /// <summary>Share of atmospheric CO₂ removed per Myr by weathering at the reference temperature.</summary>
-    private const double CO2_WEATHERING_RATE = 0.06;
-    private const double CO2_WEATHERING_REF_TEMP = 12;
-    private const double CO2_WEATHERING_TEMP_FACTOR = 0.05;
-
-    /// <summary>Extra share of CO₂ removed per Myr by plankton at reference productivity.</summary>
-    public const double CO2_DRAWDOWN_RATE = 0.02;
-
-    public const double CO2_MIN = 0.0001;
-    public const double CO2_MAX = 0.05;
+    /// <summary>
+    /// Outgassing, against today's, per unit of CO₂ that eruptions leave in the air per Myr. The rest of the
+    /// carbon budget is in <see cref="CarbonCycle"/>.
+    /// </summary>
+    private const double ERUPTED_SHARE = EXPLOSIVE_SHARE / 2.1e-6; // the simulation's eruptions average 2.1e-6 per Ma
+    /// <summary>Part of today's outgassing that comes from erupting volcanoes. The rest seeps out everywhere, all the time.</summary>
+    private const double EXPLOSIVE_SHARE = 0.5;
+    /// <summary>Time (Ma) to average eruptions over: a few volcanoes here stand for the thousands of a real planet.</summary>
+    private const double ERUPTION_MEMORY_MA = 10;
 
     /// <summary>Lifetime (Myr) of marine biomatter once production stops.</summary>
     private const double MARINE_TURNOVER_MYR = 10;
@@ -167,6 +162,13 @@ public sealed class BiomatterEngine(
     private double _accumulator;
     /// <summary>True while O₂ is above the oxygenation threshold, so only an upward crossing fires the event.</summary>
     private bool _oxygenated;
+    /// <summary>CO₂ that the temperature map was worked out for. Long steps run many rounds on one map.</summary>
+    private double _climateCo2;
+    /// <summary>CO₂ at the end of the last step, before eruptions added more.</summary>
+    private double _settledCo2;
+    /// <summary>CO₂ from eruptions lately, per Ma.</summary>
+    private double _erupted;
+    private double _eruptedThisStep;
 
     public bool Enabled { get; } = enabled;
 
@@ -179,6 +181,8 @@ public sealed class BiomatterEngine(
         _strat = strat;
         _accumulator = 0;
         _oxygenated = atmo.O2 >= OXYGENATION_THRESHOLD;
+        _settledCo2 = atmo.CO2;
+        _erupted = EXPLOSIVE_SHARE / ERUPTED_SHARE;
     }
 
     // ── Main tick ─────────────────────────────────────────────────────────────
@@ -187,7 +191,11 @@ public sealed class BiomatterEngine(
     {
         if (!Enabled || _state == null || _atmo == null || deltaMa <= 0) return null;
         _accumulator += deltaMa;
+        _climateCo2 = _atmo!.CO2;
         BiomatterTickResult? last = null;
+        // Eruptions have added their CO₂ to the air since the last round; here it counts as outgassing.
+        var due = Math.Floor((_accumulator + SurfaceEngine.TickEpsilon) / minTick) * minTick;
+        if (due > 0) _eruptedThisStep = Math.Max(0, _atmo.CO2 - _settledCo2) / due;
         while (_accumulator >= minTick - SurfaceEngine.TickEpsilon)
         {
             _accumulator = Math.Max(0, _accumulator - minTick);
@@ -196,13 +204,15 @@ public sealed class BiomatterEngine(
         return last;
     }
 
-    /// <summary>Cross-tick state: [accumulator, oxygenated, RNG (8)].</summary>
+    /// <summary>Cross-tick state: [accumulator, oxygenated, RNG (8), settled CO₂, eruptions].</summary>
     public double[] CaptureTickState()
     {
-        var s = new double[2 + Xoshiro256ss.StateDoubles];
+        var s = new double[4 + Xoshiro256ss.StateDoubles];
         s[0] = _accumulator;
         s[1] = _oxygenated ? 1 : 0;
         _rng.CopyStateTo(s.AsSpan(2));
+        s[^2] = _settledCo2;
+        s[^1] = _erupted;
         return s;
     }
 
@@ -213,6 +223,9 @@ public sealed class BiomatterEngine(
         if (s.Length > 0) _accumulator = s[0];
         if (s.Length > 1) _oxygenated = s[1] != 0;
         if (s.Length > 2) _rng.RestoreStateFrom(s.AsSpan(2));
+        var known = s.Length >= 4 + Xoshiro256ss.StateDoubles; // older saves end before these
+        _settledCo2 = known ? s[^2] : _atmo?.CO2 ?? 0;
+        _erupted = known ? s[^1] : EXPLOSIVE_SHARE / ERUPTED_SHARE;
     }
 
     // ── Static productivity helpers (public for unit testing) ─────────────────
@@ -292,7 +305,7 @@ public sealed class BiomatterEngine(
         var biogenicLayers = 0;
 
         // Area-weighted sums, turned into planet means below.
-        double cyanoSum = 0, planktonSum = 0, anaerobicSum = 0, tempSum = 0, biomatterSum = 0;
+        double cyanoSum = 0, planktonSum = 0, tempSum = 0, biomatterSum = 0, weatheringSum = 0;
         double weightSum = 0;
 
         double weight = 0;
@@ -328,10 +341,6 @@ public sealed class BiomatterEngine(
                 cyanoSum += weight * (isShallow ? cyanoP : PELAGIC_CYANO_SHARE * CyanobacteriaProductivity(temp, -1));
                 planktonSum += weight * marineP;
 
-                // CH₄ from anaerobic microbes in deep anoxic ocean
-                if (!isShallow && biomatter > 0.1)
-                    anaerobicSum += weight * biomatter * 0.1;
-
                 // ── Organic carbon burial (anoxic basins) ─────────────────
                 if (!isShallow && biomatter > 0.5)
                 {
@@ -357,6 +366,7 @@ public sealed class BiomatterEngine(
                 // ── Terrestrial biomatter (fungi & decomposers) ───────────
                 double soilD = sv.SoilDepthMap[i];
                 double vegBio = sv.BiomassMap[i];
+                weatheringSum += weight * CarbonCycle.RockWeathering(temp, sv.PrecipitationMap[i], vegBio);
                 var fungiP = FungiProductivity(temp, soilD, vegBio, atmo.O2);
 
                 if (fungiP > 0)
@@ -384,8 +394,11 @@ public sealed class BiomatterEngine(
 
         // ── Atmosphere feedback ───────────────────────────────────────────────
         atmo.O2 = StepOxygen(atmo.O2, timeMa, deltaMa, cyanoSum / weightSum, planktonSum / weightSum);
-        atmo.CO2 = StepCarbonDioxide(atmo.CO2, timeMa, deltaMa, tempSum / weightSum, planktonSum / weightSum);
-        atmo.CH4 = StepMethane(atmo.CH4, atmo.O2, deltaMa, anaerobicSum / weightSum);
+        _erupted += (_eruptedThisStep - _erupted) * (1 - Math.Exp(-deltaMa / ERUPTION_MEMORY_MA));
+        var supply = CarbonCycle.Supply(timeMa) - EXPLOSIVE_SHARE + _erupted * ERUPTED_SHARE;
+        atmo.CO2 = _settledCo2 = CarbonCycle.Step(_settledCo2, supply,
+            CarbonCycle.LandSink(weatheringSum / weightSum), tempSum / weightSum, deltaMa, _climateCo2);
+        atmo.CH4 = Methane(atmo.O2, LifeActivity(cyanoSum / weightSum, planktonSum / weightSum));
 
         // ── Events ────────────────────────────────────────────────────────────
         var meanProductivity = biomatterSum / weightSum;
@@ -595,15 +608,20 @@ public sealed class BiomatterEngine(
     // ── Atmosphere feedback ───────────────────────────────────────────────────
 
     /// <summary>
+    /// How much living matter the sea turns over, against the reference. Nutrients limit it, so extra
+    /// productivity gives diminishing returns.
+    /// </summary>
+    public static double LifeActivity(double cyanoMean, double planktonMean)
+        => Math.Min(1, Math.Sqrt(Math.Max(0, cyanoMean) / CYANO_REFERENCE))
+           + PLANKTON_SOURCE_SHARE * Math.Min(1, Math.Max(0, planktonMean) / PLANKTON_REFERENCE);
+
+    /// <summary>
     /// Advance atmospheric O₂. Inputs are planet-mean productivities (kg C/m²/Myr).
     /// Solved implicitly, so any step size is stable.
     /// </summary>
     public static double StepOxygen(double o2, double timeMa, double deltaMa, double cyanoMean, double planktonMean)
     {
-        // Nutrients limit burial, so extra productivity gives diminishing returns.
-        var activity = Math.Min(1, Math.Sqrt(Math.Max(0, cyanoMean) / CYANO_REFERENCE))
-                     + PLANKTON_SOURCE_SHARE * Math.Min(1, Math.Max(0, planktonMean) / PLANKTON_REFERENCE);
-        var source = O2_SOURCE_RATE * activity;
+        var source = O2_SOURCE_RATE * LifeActivity(cyanoMean, planktonMean);
         var reductants = O2_SOURCE_RATE * Math.Exp(-(timeMa - REDUCTANT_CROSSOVER_MA) / REDUCTANT_DECAY_MYR);
 
         // x + dt·k·√x = c, a quadratic in √x
@@ -614,23 +632,13 @@ public sealed class BiomatterEngine(
         return Math.Clamp(root * root, O2_TRACE, O2_MAX);
     }
 
-    /// <summary>Advance atmospheric CO₂ from outgassing, weathering and the biological pump.</summary>
-    public static double StepCarbonDioxide(double co2, double timeMa, double deltaMa, double meanTempC, double planktonMean)
-    {
-        var outgassing = CO2_OUTGASSING_RATE
-            * (1 + EARLY_OUTGASSING_EXCESS * Math.Exp(-(timeMa - Kernel.SimClock.INITIAL_TIME) / OUTGASSING_DECAY_MYR));
-        var warmth = Math.Clamp(Math.Exp(CO2_WEATHERING_TEMP_FACTOR * (meanTempC - CO2_WEATHERING_REF_TEMP)), 0.1, 4);
-        var removal = CO2_WEATHERING_RATE * warmth
-            + CO2_DRAWDOWN_RATE * Math.Min(1, Math.Max(0, planktonMean) / PLANKTON_REFERENCE);
-        return Math.Clamp((co2 + outgassing * deltaMa) / (1 + removal * deltaMa), CO2_MIN, CO2_MAX);
-    }
-
-    /// <summary>Advance CH₄: anaerobic production against photolysis and, once O₂ is present, oxidation.</summary>
-    private static double StepMethane(double ch4, double o2, double deltaMa, double anaerobicMean)
-    {
-        var loss = o2 > 0.01 ? 0.01 : 0.002;
-        return Math.Max(0, (ch4 + anaerobicMean * CH4_PRODUCTION_RATE * deltaMa) / (1 + loss * deltaMa));
-    }
+    /// <summary>
+    /// Share of CH₄ in the air. It lives about ten years, so on these timescales it always stands where
+    /// what microbes make balances what oxygen and sunlight destroy.
+    /// </summary>
+    /// <param name="activity">From <see cref="LifeActivity"/>: methane comes from what rots.</param>
+    public static double Methane(double o2, double activity)
+        => CH4_ANOXIC * activity / (1 + Math.Pow(Math.Max(0, o2) / CH4_OXIDATION_O2, CH4_OXIDATION_EXPONENT));
 }
 
 /// <summary>Result of a biomatter engine tick.</summary>

@@ -14,12 +14,15 @@ export const CLOUD_RADIUS = 1.011;
 export const atmosphereGlsl = /* glsl */ `
 uniform vec3 uSunDirection; // unit length
 uniform float uAirSteps;
+// Light lost on the way straight up at sea level, for red, green and blue: see airOf in weather.ts.
+uniform vec3 uGasDepth;  // scattered
+uniform vec3 uAbsorbed;  // swallowed by ozone and organic haze
+uniform vec3 uSkylight;  // from the whole sky at noon
+uniform float uSunlight; // against today's
 
 const float AIR_TOP = ${ATMOSPHERE_TOP.toFixed(3)};
 // Scale heights of gas and haze: 8.5 and 1.2 km, at the vertical scale of the terrain.
 const float GAS_H = 0.0085, HAZE_H = 0.0015;
-// Light lost on the way straight up at sea level, for red, green and blue.
-const vec3 GAS_DEPTH = vec3(0.049, 0.115, 0.281);
 const float HAZE_DEPTH = 0.03;
 
 /** Air along a ray to space, in vertical columns at sea level (after Schueler's Chapman fit). */
@@ -35,12 +38,12 @@ float airMass(float height, float cosZenith, float scale) {
 /** Share of sunlight that reaches a point. */
 vec3 sunlightAt(vec3 p) {
   float r = length(p), mu = dot(p, uSunDirection) / r, h = max(r - 1.0, 0.0);
-  return exp(-max(GAS_DEPTH * airMass(h, mu, GAS_H) + HAZE_DEPTH * airMass(h, mu, HAZE_H), 0.0));
+  return uSunlight * exp(-max((uGasDepth + uAbsorbed) * airMass(h, mu, GAS_H) + HAZE_DEPTH * airMass(h, mu, HAZE_H), 0.0));
 }
 
 /** Light from the whole sky on level ground: blue by day, fading after sunset. */
 vec3 skylight(float sunHeight) {
-  return vec3(0.055, 0.085, 0.14) * smoothstep(-0.14, 0.35, sunHeight) + vec3(0.010, 0.013, 0.020);
+  return uSunlight * uSkylight * smoothstep(-0.14, 0.35, sunHeight) + vec3(0.010, 0.013, 0.020);
 }
 
 /** Near and far distance at which a ray crosses a sphere about the origin; x > y when it misses. */
@@ -69,12 +72,14 @@ vec3 scatter(vec3 from, vec3 ray, float end, out vec3 seen) {
   for (float i = 0.0; i < uAirSteps; i++) {
     vec3 p = from + ray * (start + (i + 0.5) * stride);
     float h = max(length(p) - 1.0, 0.0);
-    vec3 gas = GAS_DEPTH / GAS_H * exp(-h / GAS_H);
+    float thin = exp(-h / GAS_H) / GAS_H;
+    vec3 gas = uGasDepth * thin;
     float haze = HAZE_DEPTH / HAZE_H * exp(-h / HAZE_H);
-    vec3 lost = exp(-(gas + haze) * stride);
-    vec3 source = (gas * gasPhase + haze * hazePhase) / (gas + haze + 1e-9) * sunlightAt(p);
+    vec3 all = gas + haze + uAbsorbed * thin + 1e-9;
+    vec3 lost = exp(-all * stride);
+    vec3 source = (gas * gasPhase + haze * hazePhase) / all * sunlightAt(p);
     // Light scattered a second time keeps twilight and the horizon from going too dark.
-    source += 0.6 * gas / (gas + haze + 1e-9) * skylight(dot(p, uSunDirection) / length(p));
+    source += 0.6 * gas / all * skylight(dot(p, uSunDirection) / length(p));
     light += seen * source * (1.0 - lost);
     seen *= lost;
   }

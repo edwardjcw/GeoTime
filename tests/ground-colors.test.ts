@@ -1,18 +1,17 @@
 import { describe, it, expect } from 'vitest';
 import { groundColors } from '../src/render/ground-colors';
 import { RockType } from '../src/shared/types';
+import { bundle } from './state-bundle';
 
 interface Place { temp: number; rain: number; kg?: number; rock?: RockType; soil?: number; ice?: number; oxygen?: number }
 
 /** Colour of one place. */
 function look({ temp, rain, kg = 0, rock = RockType.IGN_GRANITE, soil = 255, ice = 0, oxygen = 0.2 }: Place) {
-  const [r, g, b, snow] = groundColors({
-    heightMap: new Float32Array([100]),
+  const [r, g, b, snow] = groundColors(bundle(1, {
     temperatureMap: new Float32Array([temp]), precipitationMap: new Float32Array([rain]),
     biomass: new Uint8Array([(kg / 40) * 255]), landIce: new Uint8Array([ice]),
-    rockType: new Uint8Array([rock]), soil: new Uint8Array([soil]), cloudCover: new Uint8Array(1),
-    riverFlow: new Uint8Array(1), riverDirection: new Uint8Array(1).fill(255), lakeDepth: new Uint8Array(1), oxygen,
-  }, 1);
+    rockType: new Uint8Array([rock]), soil: new Uint8Array([soil]), oxygen,
+  }), 1);
   return { r, g, b, snow };
 }
 
@@ -55,13 +54,11 @@ describe('groundColors', () => {
     const n = size * size;
     const land = (i: number) => i % size < 3;
     const bytes = (value: (i: number) => number) => Uint8Array.from({ length: n }, (_, i) => value(i));
-    const rgba = groundColors({
+    const rgba = groundColors(bundle(n, {
       heightMap: Float32Array.from({ length: n }, (_, i) => (land(i) ? 100 : -100)),
-      temperatureMap: new Float32Array(n).fill(25), precipitationMap: new Float32Array(n).fill(2000),
       biomass: bytes((i) => (land(i) ? 240 : 0)), soil: bytes((i) => (land(i) ? 200 : 0)),
-      landIce: bytes(() => 0), rockType: bytes((i) => (land(i) ? RockType.IGN_GRANITE : RockType.IGN_BASALT)), cloudCover: bytes(() => 0),
-      riverFlow: bytes(() => 0), riverDirection: bytes(() => 255), lakeDepth: bytes(() => 0), oxygen: 0.2,
-    }, size);
+      rockType: bytes((i) => (land(i) ? RockType.IGN_GRANITE : RockType.IGN_BASALT)),
+    }), size);
     const cell = (col: number) => [...rgba.slice((3 * size + col) * 4, (3 * size + col) * 4 + 4)];
     for (const col of [3, 4, 6, 7]) expect(cell(col)).toEqual(cell(1));
     expect(cell(5)).not.toEqual(cell(1));

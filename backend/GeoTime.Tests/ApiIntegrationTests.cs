@@ -465,7 +465,7 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<GeoTime.A
         for (var i = 0; i < cc; i += 97)
             Assert.Equal(biomass![i] / 40 * 255, bytes[floatBytes * 3 + i], 0.51f);
         var air = await _client.GetFromJsonAsync<JsonElement>("/api/state/atmosphere");
-        Assert.Equal(air.GetProperty("o2").GetSingle(), BitConverter.ToSingle(bytes, bytes.Length - 4));
+        Assert.Equal(air.GetProperty("o2").GetSingle(), BitConverter.ToSingle(bytes, bytes.Length - 20));
     }
 
     [Fact]
@@ -477,7 +477,7 @@ public class ApiIntegrationTests : IClassFixture<WebApplicationFactory<GeoTime.A
 
         // GeoTime uses a 512×512 grid (GridConstants.CELL_COUNT = 262_144)
         const int cc = GeoTime.Core.Models.GridConstants.CELL_COUNT;
-        Assert.Equal(cc * 20 + 4, bytes.Length);
+        Assert.Equal(cc * 23 + 20, bytes.Length);
     }
 
     // ── Compute Info Endpoint (Rec 5-6) ──────────────────────────────────────

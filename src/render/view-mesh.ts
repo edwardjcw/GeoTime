@@ -2,7 +2,7 @@
 
 import * as THREE from 'three';
 import { ATMOSPHERE_TOP } from './shaders/atmosphere';
-import { DETAIL_OCTAVES, detailFrequency, drawnHeight, gridPoint, type Vec3 } from './terrain-detail';
+import { DETAIL_OCTAVES, detailFrequency, drawnHeight, gridPoint, type TerrainMaps, type Vec3 } from './terrain-detail';
 
 /** Globe radii per metre of height: about 6 times true scale. */
 export const DISPLACEMENT_SCALE = 1e-6;
@@ -37,12 +37,15 @@ export class ViewMesh {
   readonly geometry: THREE.BufferGeometry;
   /** Shared by the terrain and every overlay. */
   readonly uniforms: Record<string, THREE.IUniform>;
-  private map: { heights: Float32Array; size: number } | null = null;
+  private map: TerrainMaps | null = null;
 
   constructor(private readonly rings: number, spokes: number, heightMap: THREE.IUniform, finest = 0) {
     this.geometry = ringGeometry(rings, spokes);
     this.uniforms = {
       uHeightMap: heightMap,
+      uLand: { value: null },
+      uWater: { value: null },
+      uSeed: { value: 0 },
       uDisplacementScale: { value: DISPLACEMENT_SCALE },
       uNadir: { value: new THREE.Vector3(0, 0, 1) },
       uNadirCell: { value: [0, 0] },
@@ -59,12 +62,18 @@ export class ViewMesh {
   }
 
   setHeights(heights: Float32Array, size: number): void {
-    this.map = { heights, size };
+    this.map = { ...this.map, heights, size };
+  }
+
+  /** What the fine terrain follows; see TerrainMaps. Textures of the same maps go in uLand and uWater. */
+  setLand(land: Uint8Array, water: Uint8Array, seed: number): void {
+    if (this.map) this.map = { ...this.map, land, water, seed };
+    this.uniforms.uSeed.value = seed;
   }
 
   /** Distance from the globe's centre to the drawn surface in a direction (unit length). */
   surfaceRadius(p: Vec3): number {
-    return 1 + (this.map ? Math.max(0, drawnHeight(p, this.map.heights, this.map.size)) : 0) * DISPLACEMENT_SCALE;
+    return 1 + (this.map ? Math.max(0, drawnHeight(p, this.map)) : 0) * DISPLACEMENT_SCALE;
   }
 
   /** Call before each frame: centres the rings under the viewer. */

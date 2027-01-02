@@ -15,7 +15,10 @@ public sealed class ErosionEngine(int gridSize)
     /// above 1 fits measured rates worldwide (Harel and others, 2016). It gives hundreds of m/Ma in
     /// high ranges and about 1 m/Ma on flat shields, which is how those survive for billions of years.
     /// </summary>
-    private const double Erodibility = 2e-4;
+    /// <remarks>For rock of average strength; <see cref="RockStrength"/> gives each rock's own.</remarks>
+    private const double Erodibility = 2e-4 / MeanRockErodibility;
+    /// <summary>Mean of <see cref="RockStrength.At"/> over land.</summary>
+    private const double MeanRockErodibility = 1.3;
     /// <summary>Runoff (mm/yr) at which a drainage basin counts at its true area; about Earth's mean.</summary>
     private const double ReferenceRunoffMm = 300;
     /// <summary>Largest part of the drop to the next cell that one tick may cut away.</summary>
@@ -96,7 +99,9 @@ public sealed class ErosionEngine(int gridSize)
                 if (hm[i] < 0 || _dropM[i] <= 0) continue; // rivers only cut land
                 double boost = state.RiverChannelMap[i] >= RiverChannelErodeThreshold
                     ? RiverChannelErosionBoost : 1.0;
-                var erode = Math.Min(Erodibility * boost * _areaKm2[i] * 1e6 * _slope[i] * _slope[i] * deltaMa,
+                var average = Erodibility * boost * _areaKm2[i] * 1e6 * _slope[i] * _slope[i] * deltaMa;
+                if (!(average > 0.0003)) continue; // too little on any rock
+                var erode = Math.Min(average * RockStrength.At(strat, i, (RockType)state.RockTypeMap[i]),
                     _dropM[i] * MaxCutShare);
                 // Keep the sea out: a river cannot cut below its mouth.
                 erode = Math.Min(erode, hm[i]);

@@ -4,6 +4,7 @@
 
 import { beforeEach, describe, it, expect, vi } from 'vitest';
 import * as THREE from 'three';
+import { bundle } from './state-bundle';
 
 vi.mock('three', async (importActual) => {
   const actual = await importActual<typeof import('three')>();
@@ -71,13 +72,7 @@ describe('GlobeRenderer', () => {
 
   it('draws the ground colours and releases the old ones', () => {
     const n = GRID * GRID;
-    const ground = {
-      heightMap: heights(100),
-      temperatureMap: new Float32Array(n).fill(25), precipitationMap: new Float32Array(n).fill(2000),
-      biomass: new Uint8Array(n).fill(255), landIce: new Uint8Array(n), rockType: new Uint8Array(n),
-      soil: new Uint8Array(n).fill(255), cloudCover: new Uint8Array(n).fill(128),
-    riverFlow: new Uint8Array(n), riverDirection: new Uint8Array(n).fill(255), lakeDepth: new Uint8Array(n), oxygen: 0.2,
-    };
+    const ground = bundle(n, { soil: new Uint8Array(n).fill(255), cloudCover: new Uint8Array(n).fill(128) });
     const terrain = meshes(globe)[0].material as THREE.ShaderMaterial;
     const old = terrain.uniforms.uGround.value as THREE.DataTexture;
     const disposed = vi.fn();
@@ -132,7 +127,7 @@ describe('GlobeRenderer', () => {
         height = position.length();
       }
       const p = position.clone().normalize();
-      const ground = 1 + Math.max(0, drawnHeight([p.x, p.y, p.z], rugged, size)) * DISPLACEMENT_SCALE;
+      const ground = 1 + Math.max(0, drawnHeight([p.x, p.y, p.z], { heights: rugged, size })) * DISPLACEMENT_SCALE;
       const eye = position.length() - ground;
       expect(eye / DISPLACEMENT_SCALE).toBeCloseTo(1.8288, 3);
       expect(globe.getCamera().near).toBeLessThan(eye);
