@@ -31,12 +31,18 @@ public static class StateBundle
         var at = 0;
         // What one sees on an ice sheet is its top, high above the rock that it weighs down, and as cold as that.
         float[] height = s.HeightMap, temperature = s.TemperatureMap;
-        if (sim.GetIceThickness() is { } ice)
+        // The maps of the simulation hold the average of its short ice ages; the picture shows the moment.
+        if (sim.GetIce() is { } glaciers)
         {
+            var ice = glaciers.IceThickness;
+            var warming = glaciers.RowWarming(sim.GetCurrentTime(), s);
+            var seaFall = (float)glaciers.SeaFallM;
             height = (float[])height.Clone();
             temperature = (float[])temperature.Clone();
             for (var i = 0; i < cells; i++)
             {
+                height[i] += seaFall;
+                temperature[i] += (float)warming[i / s.GridSize];
                 if (ice[i] <= 0) continue;
                 var top = (float)GlacialEngine.IceSurface(ice[i]);
                 height[i] += top;

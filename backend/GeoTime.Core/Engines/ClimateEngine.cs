@@ -38,7 +38,7 @@ public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
     private const double REFERENCE_TEMP = 15;
 
     // ── Spin ─────────────────────────────────────────────────────────────────
-    private const double DAY_HOURS = 24;
+    internal const double DAY_HOURS = 24;
     /// <summary>Spin of the Moon's orbit against that of the planet today.</summary>
     private const double MOON_SPIN = 4.86;
     private const double MOON_AGE_MA = 4500;
@@ -160,8 +160,21 @@ public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
     /// </summary>
     public static double DayHours(double timeMa)
     {
-        var moonDistance = Math.Pow(Math.Clamp(1 + timeMa / MOON_AGE_MA, 1e-3, 1), 2.0 / 13);
-        return DAY_HOURS / (1 + MOON_SPIN * (1 - Math.Sqrt(moonDistance)));
+        return DAY_HOURS / (1 + MOON_SPIN * (1 - Math.Sqrt(MoonDistance(timeMa))));
+    }
+
+    /// <summary>Distance to the Moon against today's.</summary>
+    public static double MoonDistance(double timeMa)
+        => Math.Pow(Math.Clamp(1 + timeMa / MOON_AGE_MA, 1e-3, 1), 2.0 / 13);
+
+    /// <summary>
+    /// How much (°C) a latitude warms when the whole planet warms by one: less at the equator, more at the poles,
+    /// from the slope of <see cref="PoleCooling"/>.
+    /// </summary>
+    public static double WarmingShare(double latDeg, double timeMa, double meanTemp)
+    {
+        var s = Math.Sin(latDeg * Math.PI / 180);
+        return 1 + (PoleCooling(timeMa, meanTemp + 0.5) - PoleCooling(timeMa, meanTemp - 0.5)) * (1.0 / 3 - s * s);
     }
 
     /// <summary>
@@ -216,10 +229,27 @@ public sealed class ClimateEngine(int gridSize, GpuComputeService? gpu = null)
         return forcing + 0.8 * x + 0.2 * x * x + 1.6 * (1 - (1 - decades) * (1 - decades));
     }
 
+    /// <summary>
+    /// Heat (W/m²) lost to a haze of hydrocarbons, which sunlight makes where there is more than a tenth as much
+    /// methane as CO₂. It swallows light high up. Thick haze cools the ground by about 20 °C and then shades its
+    /// own source, so it gets no thicker (Arney and others, 2016).
+    /// </summary>
+    public static double HazeForcing(double co2, double ch4)
+    {
+        const double thickest = -20 / WarmingPerWatt;
+        return thickest * Ramp(0.1, 0.3, ch4 / Math.Max(co2, 1e-9)) * Ramp(1e-5, 1e-3, ch4);
+
+        static double Ramp(double from, double to, double x)
+        {
+            var t = Math.Clamp((x - from) / (to - from), 0, 1);
+            return t * t * (3 - 2 * t);
+        }
+    }
+
     /// <summary>Warming (°C) of the whole planet against today, from the age of the Sun and the gases in the air.</summary>
     public static double GlobalWarming(double timeMa, double co2, double ch4)
         => WarmingPerWatt * (S0 / 4 * (1 - PLANETARY_ALBEDO) * (SunBrightness(timeMa) - 1)
-                             + Co2Forcing(co2) + MethaneForcing(ch4));
+                             + Co2Forcing(co2) + MethaneForcing(ch4) + HazeForcing(co2, ch4));
 
     /// <summary>
     /// Warmth (°C) that ocean gyres bring to each cell of a row, over sea and, carried by the wind, over

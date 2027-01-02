@@ -274,7 +274,7 @@ public sealed class SimulationOrchestrator : IDisposable
         // Craters first: the step's own isostasy then lets their floors spring back.
         RunEngine("impacts", stats, () => ImpactEngine.Tick(Clock.T, deltaMa, _currentSeed, TickCount, State, EventLog));
         sw.Restart();
-        _tectonic!.IceLayerM = _surface!.GetGlacialEngine().MeltedLayerM();
+        _tectonic!.IceLayerM = _surface!.GetGlacialEngine().SettledLayerM;
         _tectonic.Tick(Clock.T, deltaMa, onProgress);
         stats.TectonicMs = stats.TectonicTotalMs = sw.ElapsedMilliseconds;
         var phases = _tectonic.LastPhaseTimings;
@@ -471,6 +471,9 @@ public sealed class SimulationOrchestrator : IDisposable
 
     /// <summary>Thickness (m) of the ice on land, or null before a planet exists.</summary>
     public float[]? GetIceThickness() => _surface?.GetGlacialEngine().IceThickness;
+
+    /// <summary>Where the ice age of the moment stands, or null before a planet exists.</summary>
+    public GlacialEngine? GetIce() => _surface?.GetGlacialEngine();
 
     private readonly Lock _waterLock = new();
     private ErosionEngine? _water;

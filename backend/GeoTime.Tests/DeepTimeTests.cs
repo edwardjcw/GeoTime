@@ -256,10 +256,152 @@ public class DeepTimeTests
         for (var i = 0; i < state.CellCount; i++) strat.InitializeBasement(i, state.HeightMap[i] < 0, -1000);
         for (var i = 0; i < state.CellCount; i++) state.PrecipitationMap[i] = 2000;
         var engine = new GlacialEngine(gs);
-        engine.Tick(-10, 1, state, strat, new Xoshiro256ss(1));
+        // A moment of the orbital cycles with average summers.
+        var time = -10.0;
+        while (Math.Abs(OrbitalCycles.SeasonStrength(time, 57) - 1) > 0.01) time += 0.001;
+        engine.Tick(time, 1, state, strat, new Xoshiro256ss(1));
         Assert.True(engine.IceThickness[11 * gs + 10] > 1000);
         Assert.Equal(0, engine.IceThickness[11 * gs + 30]); // sea
         Assert.Equal(0, engine.IceThickness[11 * gs + 45]); // island
+    }
+
+    // ── Short ice ages ────────────────────────────────────────────────────────
+
+    /// <summary>Times between peaks of a wave, averaged over a stretch before <paramref name="timeMa"/>, in ka.</summary>
+    private static double PeriodKa(Func<double, double> wave, double timeMa, double spanMa = 2)
+    {
+        var peaks = new List<double>();
+        for (var t = timeMa - spanMa; t < timeMa; t += 0.0005)
+            if (wave(t) > wave(t - 0.0005) && wave(t) >= wave(t + 0.0005)) peaks.Add(t);
+        return 1000 * (peaks[^1] - peaks[0]) / (peaks.Count - 1);
+    }
+
+    [Fact]
+    public void OrbitalCycles_MatchKnownPeriods()
+    {
+        Assert.InRange(PeriodKa(OrbitalCycles.Tilt, 0), 39, 42);
+        double Near(double t) => OrbitalCycles.SeasonStrength(t, -65) - OrbitalCycles.SeasonStrength(t, 65);
+        Assert.InRange(PeriodKa(Near, 0), 20, 24);
+        Assert.InRange(PeriodKa(Near, -1400), 13, 20); // Meyers and Malinverno (2018) find some 14
+        Assert.InRange(OrbitalCycles.Eccentricity(0), 0.015, 0.019); // 0.0167
+        Assert.InRange(OrbitalCycles.Tilt(0), 23.3, 23.6);
+        for (var t = -3.0; t < 0; t += 0.003)
+        {
+            Assert.InRange(OrbitalCycles.Eccentricity(t), 0, 0.06);
+            foreach (var lat in new[] { 65, -65, 85, 0 })
+                Assert.InRange(OrbitalCycles.SeasonStrength(t, lat), 0.6, 1.4);
+        }
+        Assert.True(OrbitalCycles.SeasonStrength(0, 65) < OrbitalCycles.SeasonStrength(0, -65));
+    }
+
+    [Fact]
+    public void IceAges_ComeAndGoWithinAStep_AndMoveTheSea()
+    {
+        // Land from the pole to 40 degrees, with a climate that leaves ice near the pole on average.
+        const int gs = 64;
+        var state = World(gs, (r, c) => r < 18 && c % 32 < 22 ? 400f : -3000f);
+        for (var i = 0; i < state.CellCount; i++)
+            state.TemperatureMap[i] = (float)(28 - 50 * Math.Pow(Math.Sin(GridGeometry.RowLatDeg(i / gs, gs) * Math.PI / 180), 2));
+        var engine = new GlacialEngine(gs);
+        double least = 1e9, most = 0, coldest = 0;
+        for (var t = -1.0; t < 0; t += 0.005)
+        {
+            engine.Update(t, state);
+            var layer = engine.MeltedLayerM();
+            least = Math.Min(least, layer);
+            most = Math.Max(most, layer);
+            coldest = Math.Min(coldest, engine.IceAgeWarming);
+            Assert.InRange(engine.IceAgeWarming, -8, 8);
+            Assert.Equal(layer > 0, engine.SeaFallM > 0); // nothing has settled yet
+        }
+        Assert.True(most > 1.3 * least, $"{least} to {most} m");
+        Assert.True(coldest < -0.5);
+
+        // The same moment gives the same ice, whatever came before.
+        engine.Update(-0.3, state);
+        var ice = (float[])engine.IceThickness.Clone();
+        engine.Update(-0.7, state);
+        engine.Update(-0.3, state);
+        Assert.Equal(ice, engine.IceThickness);
+
+        Array.Fill(state.TemperatureMap, 25f);
+        engine.Update(-0.3, state);
+        Assert.Equal(0, engine.MeltedLayerM());
+        Assert.Equal(0, engine.IceAgeWarming);
+    }
+
+    [Fact]
+    public void IceAge_SurvivesASave_AndOldSavesKeepTheirSea()
+    {
+        const int gs = 32;
+        var state = World(gs, (r, c) => r < 8 ? 400f : -3000f, -20);
+        Array.Fill(state.PrecipitationMap, 800f);
+        SurfaceEngine New()
+        {
+            var engine = new SurfaceEngine(new EventBus(), new EventLog(), 1, gs);
+            var strat = new StratigraphyStack();
+            for (var i = 0; i < state.CellCount; i++) strat.InitializeBasement(i, state.HeightMap[i] < 0, -1000);
+            engine.Initialize(state, strat);
+            return engine;
+        }
+        var first = New();
+        first.Tick(-9, 1);
+        var saved = first.CaptureTickState();
+        var ice = first.GetGlacialEngine();
+        Assert.True(ice.SettledLayerM > 0 && ice.SettledLayerM < ice.MeltedLayerM()); // settles slowly
+
+        var second = New();
+        second.RestoreTickState(saved);
+        Assert.Equal(ice.SettledLayerM, second.GetGlacialEngine().SettledLayerM);
+        Assert.Equal(ice.SeaFallM, second.GetGlacialEngine().SeaFallM);
+        Assert.Equal(ice.IceAgeWarming, second.GetGlacialEngine().IceAgeWarming);
+
+        second.RestoreTickState(saved[..^3]);
+        Assert.Equal(ice.MeltedLayerM(), second.GetGlacialEngine().SettledLayerM, 6);
+        Assert.Equal(0, second.GetGlacialEngine().SeaFallM);
+    }
+
+    [Fact]
+    public void Picture_ShowsTheIceAgeOfTheMoment()
+    {
+        const int gs = 64;
+        using var sim = new GeoTime.Core.SimulationOrchestrator(gs);
+        sim.GeneratePlanet(42);
+        var ice = sim.GetIce()!;
+        (ice.SeaFallM, ice.IceAgeWarming) = (60, -3);
+        Array.Clear(ice.IceThickness);
+        ice.IceThickness[100] = 1000;
+        var bytes = GeoTime.Api.StateBundle.Build(sim);
+        float Height(int i) => BitConverter.ToSingle(bytes, 4 * i) - sim.State.HeightMap[i];
+        float Warming(int i) => BitConverter.ToSingle(bytes, 4 * (gs * gs + i)) - sim.State.TemperatureMap[i];
+        Assert.Equal(60, Height(gs * 32), 1);
+        Assert.Equal(60 + GlacialEngine.IceSurface(1000), Height(100), 1);
+        Assert.InRange(Warming(gs * 32), -3, 0);             // the equator cools less than the poles
+        Assert.True(Warming(gs * 2) < Warming(gs * 32));
+    }
+
+    [Fact]
+    public void Haze_CoolsOnlyWhereMethaneRivalsCarbonDioxide()
+    {
+        Assert.Equal(0, ClimateEngine.HazeForcing(280e-6, 0.8e-6));   // today
+        Assert.Equal(0, ClimateEngine.HazeForcing(0.05, 1e-3));       // a young planet with plenty of CO₂
+        Assert.Equal(-20, ClimateEngine.HazeForcing(1e-3, 1e-3) * ClimateEngine.WarmingPerWatt, 6);
+        double last = -100;
+        for (var co2 = 1e-3; co2 < 0.1; co2 *= 1.1)
+        {
+            var now = ClimateEngine.HazeForcing(co2, 1e-3);
+            Assert.True(now >= last);
+            last = now;
+        }
+        // The thermostat answers: less rock dissolves under haze, so CO₂ builds up until it clears.
+        var co2Now = 1e-3;
+        for (var t = 0; t < 400; t++)
+        {
+            var temp = ClimateEngine.MeanSeaLevelTemperature + ClimateEngine.GlobalWarming(-2700, co2Now, 1e-3);
+            co2Now = CarbonCycle.Step(co2Now, CarbonCycle.Supply(-2700),
+                CarbonCycle.LandSink(0.3 * CarbonCycle.RockWeathering(temp, 900, 0)), temp, 1, ch4: 1e-3);
+        }
+        Assert.Equal(0, ClimateEngine.HazeForcing(co2Now, 1e-3), 3);
     }
 
     // ── Impacts ───────────────────────────────────────────────────────────────

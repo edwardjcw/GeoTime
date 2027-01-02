@@ -42,6 +42,8 @@ public sealed class SurfaceEngine(EventBus bus, EventLog log, uint seed, int gri
             _accumulator = Math.Max(0, _accumulator - step);
             last = Process(timeMa - _accumulator, step);
         }
+        // Ice ages come and go between two rounds, and short steps show them.
+        if (_accumulator > TickEpsilon) _glacial.Update(timeMa, _state);
         return last;
     }
 
@@ -55,12 +57,13 @@ public sealed class SurfaceEngine(EventBus bus, EventLog log, uint seed, int gri
         if (er.CellsAffected > 0)
             bus.Emit("EROSION_CYCLE", new { totalEroded = er.TotalEroded, totalDeposited = er.TotalDeposited, cellsAffected = er.CellsAffected });
 
-        if (gl.GlaciatedCells > _prevGlaciated * 1.2 && gl.GlaciatedCells > 10)
+        // Orbital cycles make ice come and go all the time; only a lasting advance is news.
+        if (gl.LastingCells > _prevGlaciated * 1.2 && gl.LastingCells > 10)
         {
-            bus.Emit("GLACIATION_ADVANCE", new { glaciatedCells = gl.GlaciatedCells, equilibriumLineAltitude = gl.EquilibriumLineAltitude });
-            log.Record(new GeoLogEntry { TimeMa = t, Type = "GLACIATION_ADVANCE", Description = $"Glaciation advancing: {gl.GlaciatedCells} cells" });
+            bus.Emit("GLACIATION_ADVANCE", new { glaciatedCells = gl.LastingCells, equilibriumLineAltitude = gl.EquilibriumLineAltitude });
+            log.Record(new GeoLogEntry { TimeMa = t, Type = "GLACIATION_ADVANCE", Description = $"Glaciation advancing: {gl.LastingCells} cells" });
         }
-        _prevGlaciated = gl.GlaciatedCells;
+        _prevGlaciated = gl.LastingCells;
 
         return new SurfaceTickResult { Erosion = er, Glacial = gl, Weathering = we, Pedogenesis = pe };
     }
@@ -69,12 +72,14 @@ public sealed class SurfaceEngine(EventBus bus, EventLog log, uint seed, int gri
 
     /// <summary>
     /// State carried between ticks that is not in <see cref="SimulationState"/>:
-    /// [accumulator, glaciated cells, RNG (8), ice thickness per cell].
+    /// [accumulator, glaciated cells, RNG (8), ice thickness per cell, settled ice,
+    /// warming and fall of the sea in the ice age of the moment].
     /// </summary>
     public double[] CaptureTickState()
     {
         var ice = _glacial.IceThickness;
-        var s = new double[2 + Xoshiro256ss.StateDoubles + ice.Length];
+        var s = new double[5 + Xoshiro256ss.StateDoubles + ice.Length];
+        (s[^3], s[^2], s[^1]) = (_glacial.SettledLayerM, _glacial.IceAgeWarming, _glacial.SeaFallM);
         s[0] = _accumulator;
         s[1] = _prevGlaciated;
         _rng.CopyStateTo(s.AsSpan(2));
@@ -93,6 +98,9 @@ public sealed class SurfaceEngine(EventBus bus, EventLog log, uint seed, int gri
         var ice = _glacial.IceThickness;
         if (s.Length < iceStart + ice.Length) return;
         for (var i = 0; i < ice.Length; i++) ice[i] = (float)s[iceStart + i];
+        // Older saves end here; their sea stood where its ice had put it.
+        (_glacial.SettledLayerM, _glacial.IceAgeWarming, _glacial.SeaFallM) = s.Length >= iceStart + ice.Length + 3
+            ? (s[^3], s[^2], s[^1]) : (_glacial.MeltedLayerM(), 0, 0);
     }
 }
 

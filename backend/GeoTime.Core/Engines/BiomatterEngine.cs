@@ -417,7 +417,7 @@ public sealed class BiomatterEngine(
         _erupted += (_eruptedThisStep - _erupted) * (1 - Math.Exp(-deltaMa / ERUPTION_MEMORY_MA));
         var supply = CarbonCycle.Supply(timeMa) - EXPLOSIVE_SHARE + _erupted * ERUPTED_SHARE;
         atmo.CO2 = _settledCo2 = CarbonCycle.Step(_settledCo2, supply,
-            CarbonCycle.LandSink(weatheringSum / weightSum), tempSum / weightSum, deltaMa, _climateCo2);
+            CarbonCycle.LandSink(weatheringSum / weightSum), tempSum / weightSum, deltaMa, _climateCo2, atmo.CH4);
         atmo.CH4 = Methane(atmo.O2, LifeActivity(cyanoSum / weightSum, planktonSum / weightSum), matSum / weightSum);
 
         // ── Events ────────────────────────────────────────────────────────────

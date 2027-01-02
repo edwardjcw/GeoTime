@@ -64,23 +64,26 @@ public static class CarbonCycle
     /// </summary>
     /// <param name="supply">Outgassing against today's.</param>
     /// <param name="landSink">From <see cref="LandSink"/>, at the present temperatures.</param>
+    /// <param name="ch4">Methane in the air, whose haze thins when CO₂ builds up.</param>
     /// <param name="climateCo2">CO₂ that the present temperatures belong to, when that is not <paramref name="co2"/>.</param>
     public static double Step(double co2, double supply, double landSink, double meanTempC, double deltaMa,
-        double? climateCo2 = null)
+        double? climateCo2 = null, double ch4 = 0)
     {
         co2 = Math.Clamp(co2, MinCo2, MaxCo2);
-        var warmthNow = ClimateEngine.Co2Forcing(climateCo2 ?? co2);
+        var warmthNow = Warmth(climateCo2 ?? co2);
         var spreading = Math.Pow(Math.Max(0, supply), SpreadingExponent);
         double low = Math.Log(MinCo2), high = Math.Log(MaxCo2);
         for (var i = 0; i < 40; i++)
         {
             var middle = (low + high) / 2;
             var next = Math.Exp(middle);
-            var warming = (ClimateEngine.Co2Forcing(next) - warmthNow) * ClimateEngine.WarmingPerWatt;
+            var warming = (Warmth(next) - warmthNow) * ClimateEngine.WarmingPerWatt;
             var excess = (next - co2) / (SupplyBarPerMa * deltaMa) + Sink(next, landSink, spreading, meanTempC, warming) - supply;
             if (excess > 0) high = middle; else low = middle;
         }
         return Math.Exp((low + high) / 2);
+
+        double Warmth(double x) => ClimateEngine.Co2Forcing(x) + ClimateEngine.HazeForcing(x, ch4);
     }
 
     /// <summary>CO₂ (bar) of a new planet that has had time to find its balance.</summary>

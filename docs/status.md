@@ -1,5 +1,87 @@
 # GeoTime — docs/status.md
 
+## Short Ice Ages, Haze, and How Much Plants Matter (2027-01-02)
+
+Takes up the three points left open by "Warm Middle Ages" below.
+
+### Changed behaviour
+
+- **Short ice ages** (`OrbitalCycles`, `GlacialEngine.Update`): the orbit and the tilt of the axis wobble over 0.02 to 0.4 Ma, which makes summers cooler and warmer. Ice now follows the summer sunlight of the moment in each latitude. More ice cools the planet, by up to 8 °C, which makes more ice. Ice sheets are far quicker than a step, so a step shows one moment of the cycles, and steps shorter than 0.5 Ma show them come and go.
+- **Cycles long ago** were shorter, since the planet spun faster and the Moon was closer.
+- **The sea** falls and rises with the ice of the moment in the picture of the planet. The simulated height map, the climate and the plates keep the average of the last 10 Ma, as the ground itself takes that long to settle.
+- **Haze** (`ClimateEngine.HazeForcing`): where methane exceeds a tenth of the CO₂, sunlight turns it into haze that swallows light high up. Thick haze cools the ground by 20 °C and gets no thicker. The thermostat answers with more CO₂, which clears it. The picture already showed such haze.
+- `GLACIATION_ADVANCE` now reports only ice that lasts through an average point of the cycles.
+- Saves carry three more numbers; older saves still load.
+
+### Checked against measurements
+
+| What | Simulation | Measured |
+|---|---|---|
+| Swing of the tilt | 39 to 42 thousand years | 41 |
+| Closeness to the Sun in summer | 20 to 24 thousand years | 19 to 23 |
+| Summer sunlight at 65° N against average | strong 11,000 and 126,000 years ago, weak 115,000 years ago | the last two thaws, and the start of the last ice age |
+| Turning of the axis 1.4 Ga ago | 65 arcseconds a year | [86 ± 3](https://doi.org/10.1073/pnas.1717689115): the Moon's average retreat is too slow for that time, as with the length of the day |
+| Cooling by haze at a fifth as much methane as CO₂ | 10 °C | [11 °C in a published model](https://arxiv.org/abs/1610.04515) |
+
+The strength of the ice's own cooling comes from the last ice age: [6 W/m² less warmth](https://archive.ipcc.ch/publications_and_data/ar4/wg1/en/ch6s6-4-1-3.html) for 5% more of the planet under ice.
+
+### Result (512 grid, seeds 42 / 7 / 1234, steps of 50 Ma)
+
+The last column samples 100 moments over 0.7 Ma.
+
+| Ga ago | Mean °C | CO₂, ppm | Ice as water, m: least to most |
+|---|---|---|---|
+| 3.5 | 21.6 / 20.5 / 22.2 | 320,000 / 290,000 / 300,000 | 10 to 102 / 6 to 122 / 4 to 62 |
+| 2.5 | 14.5 / 16.1 / 17.8 | 58,000 / 63,000 / 68,000 | 47 to 97 / 65 to 108 / 36 to 98 |
+| 2.0 | 14.6 / 14.0 / 14.7 | 37,000 / 38,000 / 41,000 | 45 to 128 / 167 to 188 / 40 to 242 |
+| 1.5 | 15.0 / 16.4 / 15.1 | 17,000 / 21,000 / 21,000 | 58 to 82 / 42 to 164 / 99 to 155 |
+| 1.0 | 14.7 / 17.3 / 16.3 | 7,200 / 8,100 / 7,500 | 59 to 227 / 27 to 101 / 39 to 64 |
+| 0.5 | 19.4 / 21.2 / 19.0 | 3,400 / 4,200 / 3,000 | 29 to 34 / 10 to 17 / 28 to 38 |
+| 0.25 | 11.7 / 14.9 / 13.0 | 920 / 1,300 / 940 | 142 to 186 / 54 to 133 / 70 to 76 |
+| Today | 14.6 / 17.7 / 15.6 | 520 / 800 / 480 | 70 to 84 / 34 to 71 / 48 to 56 |
+
+- How strong ice ages are depends on where the land lies. Land that reaches into middle latitudes lets ice advance far; where the land near the poles is already full, little changes. The Earth's last ice age bound some 120 m.
+- At their coldest, ice ages take 4.4 °C off the planet's mean.
+- No planet became hazy: methane never exceeded 5% of the CO₂ in any of the five runs.
+
+### How much plants matter
+
+Bare rock weathers at 0.5 of the speed of forested ground here. [Field studies](https://iopscience.iop.org/article/10.3847/PSJ/ad7856) find that plants speed it up 2 to 10 times, which is 0.5 to 0.1. Seed 42 with other values:
+
+| Ga ago | Bare 0.2 | Bare 0.5 (used) | Bare 1 (plants do nothing) |
+|---|---|---|---|
+| 3.5 | 27.6 °C, 530,000 ppm | 21.6 °C, 320,000 ppm | 8.2 °C, 180,000 ppm |
+| 2.5 | 24.5 °C, 120,000 ppm | 14.5 °C, 58,000 ppm | 7.1 °C, 24,000 ppm |
+| 2.0 | 24.6 °C, 74,000 ppm | 14.6 °C, 37,000 ppm | 2.4 °C, 13,000 ppm |
+| 1.5 | 24.0 °C, 39,000 ppm | 15.0 °C, 17,000 ppm | 3.6 °C, 7,600 ppm |
+| 1.0 | 24.2 °C, 18,000 ppm | 14.7 °C, 7,200 ppm | 6.1 °C, 3,200 ppm |
+| 0.5 | 25.8 °C, 7,700 ppm | 19.4 °C, 3,400 ppm | 11.0 °C, 1,700 ppm |
+| 0.25 | 11.9 °C, 1,100 ppm | 11.7 °C, 920 ppm | 13.1 °C, 900 ppm |
+| Today | 14.4 °C, 590 ppm | 14.6 °C, 520 ppm | 18.4 °C, 540 ppm |
+
+- The value sets the climate **before** forests, not the cooling after them: with forests in place all three planets end alike, within the 2 to 4 °C that separate planets with different continents.
+- With 0.2 the planet loses its ice and stays near 24 °C; with 1 it freezes to 2 to 6 °C from 2 to 1 Ga ago. The step down when forests arrive is thus 14 °C with 0.2, 8 with 0.5 and none with 1.
+- The value stays at 0.5. Rocks 2 to 1 Ga old show little ice, which speaks against 1 but cannot choose between 0.2 and 0.5.
+
+### Proof
+
+- Backend: 652 of 652 tests, on the CPU and in automatic (GPU) mode. Five are new.
+- Frontend: 536 of 536 tests, type check and build. Browser: 116 of 116 tests.
+- Three histories and the two with other plant strengths ran without engine errors.
+- Step time: about 4% longer (314 against 303 ms, one run each on a busy computer).
+
+### Risks and open points
+
+- The exact timing of the cycles [cannot be known beyond some 50 Ma](https://doi.org/10.1073/pnas.1717689115). Their rhythm and size are typical, not dated. The size of each wave was written from memory; only periods and today's values were checked.
+- Ice follows summers at once. Real sheets lag by thousands of years, grow slowly and collapse fast, which gives the Earth's 100,000-year rhythm.
+- Ice starts from land only, so it does not cover shelves that the falling sea lays bare.
+- The ice's cooling is calibrated on the Earth's last ice age and includes the fall of CO₂ that came with it.
+- The thickness of haze at very low CO₂ is uncertain.
+
+### Unreal impact
+
+None on formats. The height map that Unreal reads keeps the average sea level.
+
 ## Warm Middle Ages: The Cold Spell Explained and the Formulas Checked (2027-01-02)
 
 Planets used to spend 2 to 1 Ga ago at 4 to 7 °C under large ice sheets, while the rocks of the Earth [show a warm, mostly ice-free time](https://doi.org/10.1130/G39502.1). This finds out why, checks the formulas that had been written from memory, and adds the lengthening day, seasons and sinking bedrock. Image: today, 2 Ga and 0.5 Ga ago: [`images/warm-middle-ages.png`](images/warm-middle-ages.png).
@@ -60,11 +142,10 @@ Oxygen rose too fast, and forests appeared as soon as roots could breathe, near 
 ### Risks and open points
 
 - How long life needs to reach the land rests on one planet. Another could take half or twice as long.
-- How much plants speed up weathering is known only within a factor of ten, and it sets how far the climate cools when they arrive.
+- How much plants speed up weathering is known only within a factor of ten, and it sets how warm the planet is before they arrive (tested above).
 - The day follows an average strength of the tides. [Dated rocks](https://arxiv.org/abs/2207.00438) give days up to 2.4 hours shorter between 1.5 and 0.5 Ga.
 - CO₂ of 8,000 to 9,400 ppm at 1 Ga lies above what [some ancient soils and microbes suggest](https://doi.org/10.1130/G39502.1), less than ten times the level before industry.
 - The effect of spin on heat transport is a middle course: simple models use its square, which is thought too strong.
-- Ice ages shorter than a step, of 0.02 to 0.4 Ma, are still missing. So is haze cooling the ground, which needs more methane than these planets have.
 - The season formula (Conrad, 1946) and the share of heat carried by vapour were not checked against their papers.
 
 ### Unreal impact

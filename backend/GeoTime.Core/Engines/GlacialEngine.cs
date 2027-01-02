@@ -22,6 +22,16 @@ public sealed class GlacialEngine(int gridSize)
     /// <summary>Height (m) of ice 100 km inside its margin, which is how it stands when it moves onto new land.</summary>
     private const double ADVANCING_ICE = ICE_PROFILE * 316;
 
+    // ── Ice ages shorter than a step ─────────────────────────────────────────
+    /// <summary>
+    /// Cooling (°C) of the planet when ice spreads over all of it. At the last glacial maximum some 5% more of the
+    /// Earth was under ice; that and the fall of CO₂ that came with it took away 6 W/m² (IPCC, 2007).
+    /// </summary>
+    private const double COOLING_PER_ICE = 6 / 0.05 * ClimateEngine.WarmingPerWatt;
+    private const double MAX_ICE_AGE_COOLING = 8;
+    /// <summary>Time (Ma) over which land and sea floor settle after the sea changes; as in the isostasy of the plates.</summary>
+    private const double SETTLING_MA = 10;
+
     /// <summary>Erosion (m/Ma) per metre of ice on flat ground, where sheets are frozen to their bed; relief multiplies it.</summary>
     private const double GLACIAL_EROSION_RATE = 0.0005;
     private const double RELIEF_EROSION_FACTOR = 0.01;
@@ -42,7 +52,21 @@ public sealed class GlacialEngine(int gridSize)
     /// <summary>Rubble (m) from the latest tick that no moraine kept; rivers carry it on.</summary>
     public float[] MeltwaterLoad { get; } = new float[gridSize * gridSize];
 
-    public void Clear() => Array.Fill(IceThickness, 0f);
+    /// <summary>Cells under ice at the average point of the orbital cycles.</summary>
+    public int LastingCells { get; private set; }
+    /// <summary>Ice (m of water over the planet) averaged over many cycles, to which the height of the sea has settled.</summary>
+    public double SettledLayerM { get; internal set; }
+    /// <summary>How much colder or warmer (°C) the planet is now than the average of its cycles.</summary>
+    public double IceAgeWarming { get; internal set; }
+    /// <summary>How far (m) the sea stands now below its settled height.</summary>
+    public double SeaFallM { get; internal set; }
+
+    public void Clear()
+    {
+        Array.Fill(IceThickness, 0f);
+        LastingCells = 0;
+        SettledLayerM = IceAgeWarming = SeaFallM = 0;
+    }
 
     /// <summary>All ice on land as water, spread over the whole planet (m). The sea is lower by this much.</summary>
     public double MeltedLayerM()
@@ -61,51 +85,122 @@ public sealed class GlacialEngine(int gridSize)
     }
 
     /// <summary>
-    /// Ice starts on land where a year's snow outlasts the summer, and spreads from there over ground that
-    /// would keep it once it is high and white. Each sheet is as thick as its distance to the margin allows.
+    /// Bring the ice to where it stands at a moment of the orbital cycles. Sheets come and go within some
+    /// 10,000 years, far inside a step, so each moment has its own. A step of 1 Ma thus meets the cycles at
+    /// any point, and many steps see all of them.
     /// </summary>
-    private void GrowSheets(SimulationState state)
+    public void Update(double timeMa, SimulationState state)
     {
         var gs = gridSize;
         var distance = _distanceKm;
-        float[] height = state.HeightMap, temp = state.TemperatureMap, rain = state.PrecipitationMap;
+        var height = state.HeightMap;
         Array.Clear(IceThickness);
-        var anyCold = false;
-        for (var i = 0; i < distance.Length; i++)
+        LastingCells = 0;
+        IceAgeWarming = SeaFallM = 0;
+        double weights = 0, sea = 0, heat = 0;
+        var coldest = double.MaxValue;
+        for (var row = 0; row < gs; row++)
         {
-            distance[i] = height[i] > 0 ? float.MaxValue : 0;
-            anyCold |= height[i] > 0 && temp[i] < 0;
+            var w = GridGeometry.RowWeight(row, gs);
+            for (var i = row * gs; i < (row + 1) * gs; i++)
+            {
+                var land = height[i] > 0;
+                distance[i] = land ? float.MaxValue : 0;
+                weights += w;
+                heat += w * state.TemperatureMap[i];
+                if (!land) sea += w;
+                else if (state.TemperatureMap[i] < coldest) coldest = state.TemperatureMap[i];
+            }
         }
-        if (!anyCold) return;
-        MeasureDistance(distance); // to the sea
+        if (coldest < MAX_ICE_AGE_COOLING * 2)
+        {
+            MeasureDistance(distance);
+            Array.Copy(distance, _seaKm, distance.Length);
+            double[] share = new double[gs], strength = new double[gs];
+            Array.Fill(strength, 1);
+            for (var row = 0; row < gs; row++)
+                share[row] = ClimateEngine.WarmingShare(GridGeometry.RowLatDeg(row, gs), timeMa, heat / weights);
 
-        const byte Bare = 0, MayKeepIce = 1, Ice = 2;
+            var usual = CoverWithIce(state, strength, 0, share, out var lasting);
+            LastingCells = lasting;
+            for (var row = 0; row < gs; row++)
+                strength[row] = OrbitalCycles.SeasonStrength(timeMa, GridGeometry.RowLatDeg(row, gs));
+            // Ice cools the planet, which makes more ice: take both in turn until they agree.
+            for (var round = 0; round < 6; round++)
+            {
+                var covered = CoverWithIce(state, strength, IceAgeWarming, share, out _);
+                var warming = Math.Clamp(COOLING_PER_ICE * (usual - covered) / weights, -MAX_ICE_AGE_COOLING, MAX_ICE_AGE_COOLING);
+                var change = Math.Abs(warming - IceAgeWarming);
+                IceAgeWarming = warming;
+                if (change < 0.1) break;
+            }
+
+            for (var i = 0; i < distance.Length; i++) distance[i] = _cover[i] == Ice ? float.MaxValue : 0;
+            MeasureDistance(distance); // to the margin
+            var northKm = (float)(Math.PI * GridGeometry.EarthRadiusKm / gs);
+            // The margin lies on average half a cell outside the first frozen one.
+            Parallel.For(0, distance.Length, i => IceThickness[i] = distance[i] <= 0 ? 0
+                : (float)Math.Min(MAX_ICE_THICKNESS, ICE_PROFILE * Math.Sqrt(1000 * Math.Max(1, distance[i] - northKm / 2))));
+        }
+        SeaFallM = (MeltedLayerM() - SettledLayerM) * weights / Math.Max(sea, 0.2 * weights);
+    }
+
+    /// <summary>How much (°C) the ice age of the moment changes each row of the map.</summary>
+    public double[] RowWarming(double timeMa, SimulationState state)
+    {
+        double heat = 0, weights = 0;
+        for (var row = 0; row < gridSize; row++)
+        {
+            var w = GridGeometry.RowWeight(row, gridSize);
+            weights += w * gridSize;
+            for (var i = row * gridSize; i < (row + 1) * gridSize; i++) heat += w * state.TemperatureMap[i];
+        }
+        var warming = new double[gridSize];
+        for (var row = 0; row < gridSize; row++)
+            warming[row] = IceAgeWarming * ClimateEngine.WarmingShare(GridGeometry.RowLatDeg(row, gridSize), timeMa, heat / weights);
+        return warming;
+    }
+
+    private const byte Bare = 0, MayKeepIce = 1, Ice = 2;
+
+    /// <summary>
+    /// Mark the cells under ice, and add up their area. Ice starts on land where a year's snow outlasts the
+    /// summer, and spreads from there over ground that would keep it once it is high and white.
+    /// </summary>
+    /// <param name="strength">Strength of the summer in each row.</param>
+    /// <param name="warming">Change (°C) of the planet's mean, of which each row gets its <paramref name="share"/>.</param>
+    private double CoverWithIce(SimulationState state, double[] strength, double warming, double[] share, out int cells)
+    {
+        var gs = gridSize;
+        float[] height = state.HeightMap, temp = state.TemperatureMap, rain = state.PrecipitationMap;
         Parallel.For(0, gs, row =>
         {
             var latDeg = GridGeometry.RowLatDeg(row, gs);
+            var warmer = warming * share[row];
             for (var i = row * gs; i < (row + 1) * gs; i++)
             {
                 _cover[i] = Bare;
-                if (height[i] <= 0 || temp[i] >= 0) continue;
-                var season = SeasonRange(latDeg, distance[i]);
-                if (YearlyBalance(temp[i], season, rain[i]) > 0) _cover[i] = Ice;
-                else if (YearlyBalance(temp[i] - LAPSE_RATE * IceSurface(ADVANCING_ICE) / 1000, Math.Min(season, ICE_SEASON), rain[i]) > 0)
+                var mean = temp[i] + warmer;
+                if (height[i] <= 0 || mean >= 0) continue;
+                var season = strength[row] * SeasonRange(latDeg, _seaKm[i]);
+                if (YearlyBalance(mean, season, rain[i]) > 0) _cover[i] = Ice;
+                else if (YearlyBalance(mean - LAPSE_RATE * IceSurface(ADVANCING_ICE) / 1000, Math.Min(season, strength[row] * ICE_SEASON), rain[i]) > 0)
                     _cover[i] = MayKeepIce;
             }
         });
         for (var i = 0; i < _cover.Length; i++)
             if (_cover[i] == Ice) _spreading.Push(i);
         Span<int> around = stackalloc int[4];
+        double area = 0;
+        cells = 0;
         while (_spreading.TryPop(out var at))
+        {
+            cells++;
+            area += GridGeometry.RowWeight(at / gs, gs);
             foreach (var n in around[..GridGeometry.Neighbors4(at, gs, around)])
                 if (_cover[n] == MayKeepIce) { _cover[n] = Ice; _spreading.Push(n); }
-
-        for (var i = 0; i < distance.Length; i++) distance[i] = _cover[i] == Ice ? float.MaxValue : 0;
-        MeasureDistance(distance); // to the margin
-        var northKm = (float)(Math.PI * GridGeometry.EarthRadiusKm / gs);
-        // The margin lies on average half a cell outside the first frozen one.
-        Parallel.For(0, distance.Length, i => IceThickness[i] = distance[i] <= 0 ? 0
-            : (float)Math.Min(MAX_ICE_THICKNESS, ICE_PROFILE * Math.Sqrt(1000 * Math.Max(1, distance[i] - northKm / 2))));
+        }
+        return area;
     }
 
     /// <summary>Turn a map of zeros and MaxValue into the distance (km) of each cell to the nearest zero.</summary>
@@ -144,6 +239,7 @@ public sealed class GlacialEngine(int gridSize)
     }
 
     private readonly float[] _distanceKm = new float[gridSize * gridSize];
+    private readonly float[] _seaKm = new float[gridSize * gridSize];
     private readonly byte[] _cover = new byte[gridSize * gridSize];
     private readonly Stack<int> _spreading = new();
 
@@ -201,7 +297,8 @@ public sealed class GlacialEngine(int gridSize)
         var cc = gridSize * gridSize;
         Span<int> neighborBuffer = stackalloc int[4];
 
-        GrowSheets(state);
+        Update(timeMa, state);
+        SettledLayerM += (MeltedLayerM() - SettledLayerM) * (1 - Math.Exp(-deltaMa / SETTLING_MA));
 
         // ── Erosion and moraines (in order, since cells affect their neighbours) ──
         Array.Clear(MeltwaterLoad);
@@ -249,13 +346,14 @@ public sealed class GlacialEngine(int gridSize)
                 break;
             }
         }
-        return new GlacialResult { GlaciatedCells = glaciated, EquilibriumLineAltitude = ela, TotalEroded = totalEroded, TotalDeposited = totalDepo };
+        return new GlacialResult { GlaciatedCells = glaciated, LastingCells = LastingCells, EquilibriumLineAltitude = ela, TotalEroded = totalEroded, TotalDeposited = totalDepo };
     }
 }
 
 public sealed class GlacialResult
 {
     public int GlaciatedCells { get; set; }
+    public int LastingCells { get; set; }
     public double EquilibriumLineAltitude { get; set; }
     public double TotalEroded { get; set; }
     public double TotalDeposited { get; set; }
