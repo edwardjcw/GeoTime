@@ -353,12 +353,18 @@ export interface StateBundle {
   soil: Uint8Array;
   /** Share of the sky under cloud; 255 is all of it. */
   cloudCover: Uint8Array;
+  /** Discharge of the river in each cell: 40 steps per factor of ten, from 1 m³/s. */
+  riverFlow: Uint8Array;
+  /** Neighbour it flows to, 0 to 8 by row from the north-west; 255 for none. */
+  riverDirection: Uint8Array;
+  /** Lake depth in metres, at most 255. */
+  lakeDepth: Uint8Array;
   /** Share of oxygen in the air (0-1). */
   oxygen: number;
 }
 
 /**
- * Fetch the state bundle. Layout: the three float32 maps, the five byte maps, then oxygen as float32,
+ * Fetch the state bundle. Layout: the three float32 maps, the eight byte maps, then oxygen as float32,
  * in the order of {@link StateBundle}.
  *
  * @param cellCount - Total number of grid cells (gridSize × gridSize).
@@ -366,7 +372,7 @@ export interface StateBundle {
 export async function getStateBundle(cellCount: number, signal?: AbortSignal): Promise<StateBundle> {
   const buf = await getBinary('/api/state/bundle/binary', signal);
   const floatBytes = cellCount * Float32Array.BYTES_PER_ELEMENT;
-  const expected = floatBytes * 3 + cellCount * 5 + 4;
+  const expected = floatBytes * 3 + cellCount * 8 + 4;
   if (buf.byteLength !== expected) {
     throw new Error(`State bundle is ${buf.byteLength} bytes, expected ${expected}`);
   }
@@ -381,6 +387,9 @@ export async function getStateBundle(cellCount: number, signal?: AbortSignal): P
     rockType: bytes(2),
     soil: bytes(3),
     cloudCover: bytes(4),
+    riverFlow: bytes(5),
+    riverDirection: bytes(6),
+    lakeDepth: bytes(7),
     oxygen: new DataView(buf).getFloat32(expected - 4, true),
   };
 }

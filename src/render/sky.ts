@@ -11,12 +11,19 @@ import {
 /** How finely the scene is drawn. Software renderers, as on CI, get the low setting. */
 export interface SkyQuality {
   airSteps: number;
+  /** Smooth the edges of shapes with extra samples. */
+  antialias: boolean;
+  /** Smallest detail drawn on the ground and in clouds (globe radii). */
+  finest: number;
   /** Canvas pixels per screen pixel, along each side. */
   resolution: number;
   cloudTexture: number;
+  /** Size of the mesh: rings round the viewer, and points on each. */
+  rings: number;
+  spokes: number;
 }
-const HIGH: SkyQuality = { airSteps: 12, resolution: 1, cloudTexture: 4096 };
-const LOW: SkyQuality = { airSteps: 4, resolution: 0.6, cloudTexture: 1024 };
+const HIGH: SkyQuality = { airSteps: 12, antialias: true, finest: 0, resolution: 1, cloudTexture: 4096, rings: 260, spokes: 360 };
+const LOW: SkyQuality = { airSteps: 3, antialias: false, finest: 0.0016, resolution: 0.5, cloudTexture: 1024, rings: 140, spokes: 180 };
 
 export function skyQuality(rendererName: string): SkyQuality {
   return /swiftshader|llvmpipe|software|basic render/i.test(rendererName) ? LOW : HIGH;
@@ -62,7 +69,8 @@ export class Sky {
   private cloudsWanted = true;
   private dataShown = false;
 
-  constructor(private readonly scene: THREE.Scene, sunDirection: THREE.Vector3, quality: SkyQuality) {
+  constructor(private readonly scene: THREE.Scene, sunDirection: THREE.Vector3, quality: SkyQuality,
+    viewer: Record<string, THREE.IUniform>) {
     this.cloudTarget = new THREE.WebGLRenderTarget(quality.cloudTexture, quality.cloudTexture / 2, {
       format: THREE.RGBAFormat, type: THREE.UnsignedByteType, depthBuffer: false,
       minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, wrapS: THREE.RepeatWrapping,
@@ -95,7 +103,7 @@ export class Sky {
     }));
     this.air.renderOrder = 4;
     this.clouds = new THREE.Mesh(new THREE.SphereGeometry(CLOUD_RADIUS, 256, 128), new THREE.ShaderMaterial({
-      uniforms: this.uniforms, vertexShader: cloudVertexShader, fragmentShader: cloudFragmentShader,
+      uniforms: { ...viewer, ...this.uniforms }, vertexShader: cloudVertexShader, fragmentShader: cloudFragmentShader,
       side: THREE.DoubleSide, transparent: true, depthWrite: false,
     }));
     this.clouds.renderOrder = 5;

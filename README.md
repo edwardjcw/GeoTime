@@ -33,6 +33,7 @@ GeoTime uses a client-server architecture where all computation-heavy simulation
 - **Cross-Section Viewer**: Interactive great-circle cross-sections with split-scale rendering
 - **Geological Descriptions**: Context-backed descriptions with streaming-first UI and batch fallback
 - **Performance**: Adaptive tick rate, deterministic seeded PRNG, CPU/GPU compute paths
+- **Globe**: Land coloured by climate and plants, rivers and lakes from simulated flow, sea colour from depth, clouds from simulated cover, and continuous zoom from orbit to eye height. Detail finer than the simulation grid is decoration
 - **UI**: Globe viewport, collapsible sidebar, layer overlays, geological timeline, inspect panel, URL seed sharing
 
 ## Research
@@ -161,7 +162,7 @@ The `unreal/GeoTimeUE/` directory contains an Unreal Engine 5 project that conne
 ### Frontend (`src/`)
 - `src/api/backend-client.ts` — REST API client for backend communication
 - `src/shared/types.ts` — Shared TypeScript type definitions
-- `src/render/` — Three.js globe renderer, icosphere mesh, cross-section Canvas 2D renderer
+- `src/render/` — Three.js globe renderer (viewer-centred terrain mesh, rivers, sea, air and clouds), cross-section Canvas 2D renderer
 - `src/ui/` — DOM-based app shell with HUD, sidebar, inspect panel, timeline
 - `tests/` — Vitest unit tests
 - `e2e/` — Playwright browser tests

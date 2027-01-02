@@ -329,6 +329,34 @@ public class ReliefTests
     }
 
     [Theory]
+    [InlineData(1500f, true)]
+    [InlineData(150f, false)]
+    public void HollowsHoldLakesOnlyWhereEnoughWaterFlowsIn(float rainMm, bool wet)
+    {
+        const int Gs = 64;
+        var state = new SimulationState(Gs);
+        Array.Fill(state.TemperatureMap, 20);
+        Array.Fill(state.PrecipitationMap, rainMm);
+        // Land that falls eastwards to the sea, with a hollow in the middle.
+        for (var i = 0; i < state.CellCount; i++)
+            state.HeightMap[i] = i % Gs is < 8 or >= 56 ? -3000 : 2000 - 30 * (i % Gs);
+        var hollow = Gs / 2 * Gs + 30;
+        state.HeightMap[hollow] = 800;
+
+        var water = new ErosionEngine(Gs).FindWater(state);
+        Assert.Equal(wet ? 270 : 0, water.LakeDepth[hollow]); // full to the rim one cell east, at 1,070 m
+        Assert.Equal(hollow, Array.FindIndex(water.LakeDepth, d => d > 0) is >= 0 and var first ? first : hollow);
+
+        var river = hollow + 3;
+        Assert.Equal(5, water.Downstream[river]); // east
+        Assert.Equal(-1, water.Downstream[Gs / 2 * Gs + 60]); // the sea has no rivers
+        // Runoff times area of the 26 cells upstream in each row. The lake may spill into a row beside it.
+        var upstream = 3 * 26 * GridGeometry.CellAreaKm2(river, Gs);
+        var expected = ErosionEngine.Runoff(20, rainMm) * upstream * 1000 / 3.156e7;
+        Assert.Equal(expected, water.Discharge[river - Gs] + water.Discharge[river] + water.Discharge[river + Gs], expected * 0.05);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public void RiversFillInlandSeasButWavesKeepOceanShelvesUnderWater(bool oceanNearby)

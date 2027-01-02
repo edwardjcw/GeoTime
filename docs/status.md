@@ -1,5 +1,34 @@
 # GeoTime — docs/status.md
 
+## Visual Realism R6 and R7: Detail Close Up, Rivers and Lakes (2027-01-02)
+
+Zooming runs smoothly from orbit to eye height, and large rivers and lakes show. Images: [`images/r6-sky-and-detail.png`](images/r6-sky-and-detail.png).
+
+### Changed behaviour
+
+- **Fine terrain** (`terrain-detail.ts`, `shaders/terrain.ts`): noise from 60 km down to 4 m fills in between grid cells. It is rough where the simulated land is steep and gentle on plains, never drowns land, and makes coasts wind at every scale. It is for display only: inspector and cross-section still show simulated values. The pattern is the same for every planet, not set by its seed as the plan proposed, and does not depend on rock type.
+- **Mesh** (`view-mesh.ts`): rings round the point under the viewer replace the fixed globe mesh, so triangles look about equally large from any height. Overlays use the same rings. `icosphere.ts` is gone.
+- **Eye height**: `terrain-detail.ts` repeats the shader's terrain on the CPU, so the viewer stands on the ground that is drawn. The two must be changed together.
+- **First person**: the camera comes down smoothly and lifts its gaze, instead of jumping to the ground.
+- **Rivers and lakes** (`ErosionEngine.FindWater`): from the flow model that erosion uses. Runoff follows Turc (1954), and river width follows discharge (Leopold and Maddock, 1953), drawn about twice as wide. A hollow holds a lake only if as much water flows in as evaporates from it. The three planets today carry 0.83 to 0.88 million m³ of water a second to the sea.
+- **State bundle**: three more byte maps (river discharge, river direction, lake depth) after cloud cover; now 5 MB. Finding the water takes about 20 ms per request.
+- **Clouds** break into billows up close.
+- **Software renderers** draw at half resolution with no edge smoothing and little fine detail. A frame then takes about as long as before R5.
+
+### Proof
+
+Backend 618/618 on the CPU and 618/618 with `GEOTIME_COMPUTE=auto`, Vitest 516/516, type check and build clean, Playwright 116/116 (the five first-person tests again after the last change, which made the descent run on time instead of frames). The RTX 2070 holds 60 FPS at 1400 x 1000 in every view tried; 1080p was not measured. A simulation step takes 3 to 4% longer than at R4, timed side by side.
+
+### Risks and open points
+
+- Passing down through the cloud layer, clouds can show a hard edge for a moment.
+- Rivers are painted on the ground; they do not cut a valley into the fine terrain, so at eye level they can lie on a slope.
+- Walking speed is unchanged, at about 5.5 km per frame, which is fast for the finer ground.
+
+### Unreal impact
+
+Unreal keeps its old look. It does not read the state bundle, so climate colours, rivers, lakes, sky and fine terrain are missing there. `SimulationOrchestrator.FindWater` holds the water maps, but no separate endpoint serves them yet.
+
 ## Continents Keep Their Crust (2027-01-02)
 
 Follow-up to the open point of R4: why so much continent lies under shallow sea.
@@ -49,7 +78,7 @@ The planet has air, clouds, a sea with depth and sun glitter, and stars.
 - **Switch**: "Show clouds in the sky" in the sidebar, on by default. Clouds also hide while a data overlay shows.
 - **Cloud overlay** shows the simulated cover instead of rain.
 - **State bundle**: a fifth byte map, cloud cover, after soil. It is 256 KB larger.
-- **Software renderers** (CI) draw at 60% resolution with a simpler sky. At full resolution a frame took about three times as long as before.
+- **Software renderers** (CI) draw at lower resolution with a simpler sky. At full resolution a frame took about three times as long as before.
 
 ### Proof
 

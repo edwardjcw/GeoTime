@@ -1,6 +1,6 @@
 # Plan: a planet that looks true to life
 
-Status, 2027-01-01: R0 to R3 are implemented (results and shortfalls in [`status.md`](status.md)). R4 to R7 are proposed.
+Status, 2027-01-02: R0 to R7 are implemented. Results and shortfalls are in [`status.md`](status.md).
 
 ![Before, after R1 and after R2](images/visual-realism-r0-r2.png)
 
@@ -104,7 +104,7 @@ Done when: no visible blocks or class edges; the 4.5 Ga image has no green; dese
 
 ### R5. Ocean, atmosphere and clouds
 
-Files: new `src/render/atmosphere.ts` and `src/render/clouds.ts`, plus `globe-renderer.ts`.
+Files: new `src/render/sky.ts`, `src/render/shaders/atmosphere.ts` and `src/render/shaders/clouds.ts`, plus `globe-renderer.ts`.
 
 - Ocean: colour from depth (turquoise shelves to dark blue basins), a tight sun glint with wave detail, and a brighter edge at grazing angles.
 - Atmosphere: blue rim, soft day-night boundary with warm colours, haze towards the horizon, and a real sky in first-person mode.

@@ -469,6 +469,16 @@ public sealed class SimulationOrchestrator : IDisposable
     /// <summary>Thickness (m) of the ice on land, or null before a planet exists.</summary>
     public float[]? GetIceThickness() => _surface?.GetGlacialEngine().IceThickness;
 
+    private readonly Lock _waterLock = new();
+    private ErosionEngine? _water;
+
+    /// <summary>Rivers and lakes on the current surface, for display.</summary>
+    public WaterMaps FindWater()
+    {
+        // The engine keeps its working arrays between calls, and several requests may come at once.
+        lock (_waterLock) return (_water ??= new ErosionEngine(_gridSize)).FindWater(State);
+    }
+
     /// <summary>Get the current feature registry.</summary>
     public FeatureRegistry GetFeatureRegistry() => State.FeatureRegistry;
 

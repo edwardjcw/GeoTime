@@ -1,31 +1,51 @@
 // ─── Globe Renderer ─────────────────────────────────────────────────────────
-// Three.js WebGL renderer for the GeoTime globe: an icosphere displaced by height and
+// Three.js WebGL renderer for the GeoTime globe: a mesh centred on the viewer, displaced by height and
 // shaded per pixel (see shaders/globe.ts), with data overlays on the same mesh.
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { StateBundle } from '../api/backend-client';
 import { groundColors } from './ground-colors';
-import { createIcosphere, icosphereRadius } from './icosphere';
-import { displacementGlsl, globeFragmentShader, globeVertexShader } from './shaders/globe';
+import { DISPLACEMENT_SCALE, ViewMesh } from './view-mesh';
+import { globeFragmentShader, globeVertexShader } from './shaders/globe';
+import { displacementGlsl, gridUvGlsl } from './shaders/terrain';
 import { Sky, skyQuality } from './sky';
 
 // ─── Event-layer overlay shaders (Phase D6) ──────────────────────────────────
 
 const eventLayerVertexShader = /* glsl */ `
 ${displacementGlsl}
-varying vec2 vUv;
 void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced(0.003), 1.0);
+  gl_Position = placed(0.003);
 }
 `;
 
+/** Name of the graphics device, needed before the real canvas exists. */
+function graphicsName(): string {
+  const gl = document.createElement('canvas').getContext?.('webgl2');
+  const info = gl?.getExtension('WEBGL_debug_renderer_info');
+  const name = gl && info ? String(gl.getParameter(info.UNMASKED_RENDERER_WEBGL)) : '';
+  gl?.getExtension('WEBGL_lose_context')?.loseContext(); // browsers allow only a few at a time
+  return name;
+}
+
+/** Rivers and lakes as the terrain shader reads them: flow, direction and lake depth of each cell. */
+function waterTexture(flow: Uint8Array, direction: Uint8Array, lake: Uint8Array, size: number): THREE.DataTexture {
+  const rgba = new Uint8Array(size * size * 4);
+  for (let i = 0; i < size * size; i++) rgba.set([flow[i], direction[i], lake[i], 255], i * 4);
+  const texture = new THREE.DataTexture(rgba, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+  texture.flipY = true;
+  texture.needsUpdate = true;
+  return texture;
+}
+
 const eventLayerFragmentShader = /* glsl */ `
 uniform sampler2D uEventMap;
-varying vec2 vUv;
+${gridUvGlsl}
+uniform vec3 uNadir;
+varying vec3 vOffset;
 void main() {
-  vec4 col = texture2D(uEventMap, vUv);
+  vec4 col = texture2D(uEventMap, gridUv(uNadir + vOffset));
   if (col.a < 0.01) discard;
   gl_FragColor = col;
 }
@@ -49,19 +69,19 @@ const EVENT_LAYER_PALETTE: Record<string, [number, number, number]> = {
 // Each overlay sits a hair above the terrain, at its own height, to prevent z-fighting.
 const biomeVertexShader = /* glsl */ `
 ${displacementGlsl}
-varying vec2 vUv;
 void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced(0.002), 1.0);
+  gl_Position = placed(0.002);
 }
 `;
 
 const biomeFragmentShader = /* glsl */ `
 uniform sampler2D uBiomeMap;
-varying vec2 vUv;
+${gridUvGlsl}
+uniform vec3 uNadir;
+varying vec3 vOffset;
 
 void main() {
-  vec4 col = texture2D(uBiomeMap, vUv);
+  vec4 col = texture2D(uBiomeMap, gridUv(uNadir + vOffset));
   if (col.a < 0.01) discard;
   gl_FragColor = col;
 }
@@ -69,10 +89,8 @@ void main() {
 
 const plateVertexShader = /* glsl */ `
 ${displacementGlsl}
-varying vec2 vUv;
 void main() {
-  vUv = uv;
-  gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced(0.0025), 1.0);
+  gl_Position = placed(0.0025);
 }
 `;
 
@@ -81,7 +99,9 @@ uniform sampler2D uPlateMap;
 uniform sampler2D uSutureMap;
 uniform float uMuted;
 uniform float uGridSize;
-varying vec2 vUv;
+${gridUvGlsl}
+uniform vec3 uNadir;
+varying vec3 vOffset;
 
 // Hash a float into a pseudo-random colour
 vec3 plateColor(float id) {
@@ -110,6 +130,7 @@ bool isActiveBoundary(vec2 uv) {
 }
 
 void main() {
+  vec2 vUv = gridUv(uNadir + vOffset);
   float id = plateIdAt(vUv);
   if (id < 0.5) discard;
   vec3 col = plateColor(id);
@@ -132,9 +153,6 @@ void main() {
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
-const SUBDIVISION_LEVEL = 6; // ~82 000 triangles
-/** Globe radii per metre of height: about 6 times true scale. */
-const DISPLACEMENT_SCALE = 1e-6;
 /** How much steeper slopes look to the sun than they are; independent of the scale above. */
 const RELIEF_STRENGTH = 12;
 /** Towards the sun, which stands still: the camera moves around a fixed globe. */
@@ -204,7 +222,9 @@ export class GlobeRenderer {
   private eventLayerTexture: THREE.DataTexture | null = null;
 
   private groundTexture: THREE.DataTexture;
+  private waterTexture = waterTexture(new Uint8Array(1), new Uint8Array([255]), new Uint8Array(1), 1);
   private readonly sky: Sky;
+  private readonly view: ViewMesh;
 
   private triangleCount: number;
   private _isFirstPerson = false;
@@ -216,6 +236,10 @@ export class GlobeRenderer {
   private _fpLon = 0;
   private _fpYaw = 0;
   private _fpPitch = 0;
+  /** Height (globe radii) from which the viewer is still coming down, and where that began. */
+  private _fpDrop = 0;
+  private _fpDropFrom = 0;
+  private _fpDropTime = 0;
   private _fpPointerLocked = false;
   private _fpClickHandler: (() => void) | null = null;
   private _fpPLChangeHandler: (() => void) | null = null;
@@ -234,19 +258,15 @@ export class GlobeRenderer {
   /** Scratch vector to avoid allocations in hot animation path. */
   private _windScratch = new THREE.Vector3();
 
-  // ── First-person terrain height map (CPU copy for camera positioning) ────
-  private _fpHeightMap: Float32Array | null = null;
-  private _fpHeightGridSize = 512;
-
   constructor(container: HTMLElement) {
     // ── Renderer ──────────────────────────────────────────────────────────
+    const quality = skyQuality(graphicsName());
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: quality.antialias,
       powerPreference: 'high-performance',
       preserveDrawingBuffer: true,
     });
     this.renderer.domElement.dataset.testid = 'globe-canvas';
-    const quality = skyQuality(this.getWebGLRendererInfo());
     this.renderer.setPixelRatio(window.devicePixelRatio * quality.resolution);
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(this.renderer.domElement);
@@ -296,34 +316,24 @@ export class GlobeRenderer {
     );
     this.groundTexture.needsUpdate = true;
 
-    this.sky = new Sky(this.scene, SUN_DIRECTION, quality);
+    this.view = new ViewMesh(quality.rings, quality.spokes, this.heightUniform, quality.finest);
+    this.sky = new Sky(this.scene, SUN_DIRECTION, quality, this.view.uniforms);
 
     // ── Globe ShaderMaterial ──────────────────────────────────────────────
     this.globeMaterial = new THREE.ShaderMaterial({
       uniforms: {
-        uHeightMap: this.heightUniform,
-        uDisplacementScale: { value: DISPLACEMENT_SCALE },
+        ...this.view.uniforms,
         ...this.sky.uniforms,
         uReliefStrength: { value: RELIEF_STRENGTH },
         uGround: { value: this.groundTexture },
+        uWater: { value: this.waterTexture },
       },
       vertexShader: globeVertexShader,
       fragmentShader: globeFragmentShader,
     });
 
-    // ── Icosphere geometry ────────────────────────────────────────────────
-    const ico = createIcosphere(SUBDIVISION_LEVEL);
-    this.triangleCount = ico.indices.length / 3;
-
-    const geometry = new THREE.BufferGeometry();
-    geometry.setAttribute('position', new THREE.BufferAttribute(ico.positions, 3));
-    geometry.setAttribute('uv', new THREE.BufferAttribute(ico.uvs, 2));
-    geometry.setIndex(new THREE.BufferAttribute(ico.indices, 1));
-    // On a unit sphere the normal is the position. (computeVertexNormals would give
-    // the duplicated seam vertices different normals and crack the displaced mesh.)
-    geometry.setAttribute('normal', new THREE.BufferAttribute(ico.positions.slice(), 3));
-
-    this.globeMesh = new THREE.Mesh(geometry, this.globeMaterial);
+    this.triangleCount = this.view.geometry.getIndex()!.count / 3;
+    this.globeMesh = new THREE.Mesh(this.view.geometry, this.globeMaterial);
     this.scene.add(this.globeMesh);
   }
 
@@ -352,10 +362,7 @@ export class GlobeRenderer {
 
     this.heightUniform.value = this.heightTexture;
 
-    // Save a CPU-side reference for first-person terrain height sampling.
-    // The DataTexture keeps this array alive, so saving the same reference is safe.
-    this._fpHeightMap = heightData;
-    this._fpHeightGridSize = gridSize;
+    this.view.setHeights(heightData, gridSize); // the viewer stands on it
   }
 
   /**
@@ -392,8 +399,7 @@ export class GlobeRenderer {
         uniforms: {
           uPlateMap: { value: this.plateTexture },
           uSutureMap: { value: this.sutureTexture },
-          uHeightMap: this.heightUniform,
-          uDisplacementScale: { value: DISPLACEMENT_SCALE },
+          ...this.view.uniforms,
           uMuted: { value: this.plateMuted ? 1.0 : 0.0 },
           uGridSize: { value: gridSize },
         },
@@ -472,13 +478,16 @@ export class GlobeRenderer {
     // Dynamically adjust near clipping plane based on camera distance to avoid
     // depth-buffer precision issues at large distances. On the surface it must be nearer than
     // the ground at the viewer's feet, or the ground disappears.
-    const near = nowFP ? FIRST_PERSON_NEAR : Math.max(0.01, dist * 0.01);
+    const near = nowFP ? Math.min(0.01, FIRST_PERSON_NEAR + this._fpDrop * 0.1) : Math.max(0.01, dist * 0.01);
     if (Math.abs(this.camera.near - near) > near * 0.1) {
       this.camera.near = near;
     }
     this.camera.far = nowFP ? FIRST_PERSON_FAR : ORBIT_FAR;
     this.camera.updateProjectionMatrix();
 
+    this.view.update(this.camera.position);
+    this.view.uniforms.uPixelAngle.value =
+      (2 * Math.tan(THREE.MathUtils.degToRad(this.camera.fov / 2))) / Math.max(1, this.renderer.domElement.height);
     this.sky.setDataShown([this.plateMesh, this.biomeMesh, this.eventLayerMesh].some((m) => m?.visible));
     this.sky.update(this.renderer);
     this.renderer.render(this.scene, this.camera);
@@ -593,8 +602,7 @@ export class GlobeRenderer {
       this.biomeMaterial = new THREE.ShaderMaterial({
         uniforms: {
           uBiomeMap: { value: this.biomeTexture },
-          uHeightMap: this.heightUniform,
-          uDisplacementScale: { value: DISPLACEMENT_SCALE },
+          ...this.view.uniforms,
         },
         vertexShader: biomeVertexShader,
         fragmentShader: biomeFragmentShader,
@@ -639,8 +647,8 @@ export class GlobeRenderer {
   }
 
   /**
-   * Colour the ground of the plain terrain view from climate, rock, soil, plants and ice, and
-   * spread clouds over it.
+   * Colour the ground of the plain terrain view from climate, rock, soil, plants and ice, draw its
+   * rivers and lakes, and spread clouds over it.
    * @param gridSize - Width/height of the square grid.
    */
   updateGround(state: StateBundle, gridSize: number): void {
@@ -653,6 +661,9 @@ export class GlobeRenderer {
     this.groundTexture.flipY = true;
     this.groundTexture.needsUpdate = true;
     this.globeMaterial.uniforms.uGround.value = this.groundTexture;
+    this.waterTexture.dispose();
+    this.waterTexture = waterTexture(state.riverFlow, state.riverDirection, state.lakeDepth, gridSize);
+    this.globeMaterial.uniforms.uWater.value = this.waterTexture;
     this.sky.setCloudCover(state.cloudCover, gridSize);
   }
 
@@ -744,8 +755,7 @@ export class GlobeRenderer {
       this.eventLayerMaterial = new THREE.ShaderMaterial({
         uniforms: {
           uEventMap:          { value: this.eventLayerTexture },
-          uHeightMap:         this.heightUniform,
-          uDisplacementScale: { value: DISPLACEMENT_SCALE },
+          ...this.view.uniforms,
         },
         vertexShader: eventLayerVertexShader,
         fragmentShader: eventLayerFragmentShader,
@@ -790,10 +800,9 @@ export class GlobeRenderer {
     );
     const raycaster = new THREE.Raycaster();
     raycaster.setFromCamera(ndc, this.camera);
-    const hits = raycaster.intersectObject(this.globeMesh);
-    if (hits.length === 0) return null;
+    const point = raycaster.ray.intersectSphere(new THREE.Sphere(undefined, 1), new THREE.Vector3());
+    if (!point) return null;
 
-    const point = hits[0].point;
     const r = point.length();
     const lat = Math.asin(Math.max(-1, Math.min(1, point.y / r))) * (180 / Math.PI);
     const lon = Math.atan2(point.z, point.x) * (180 / Math.PI);
@@ -819,6 +828,7 @@ export class GlobeRenderer {
     this.eventLayerTexture?.dispose();
     this.eventLayerMaterial?.dispose();
     this.groundTexture.dispose();
+    this.waterTexture.dispose();
     this.sky.dispose();
     this.scene.clear();
 
@@ -844,6 +854,8 @@ export class GlobeRenderer {
     this._fpLon = Math.atan2(pos.z, pos.x) * (180 / Math.PI);
     this._fpYaw = 0;
     this._fpPitch = 0;
+    this._fpDrop = this._fpDropFrom = Math.max(0, r - 1);
+    this._fpDropTime = performance.now();
 
     this.controls.enabled = false;
 
@@ -943,11 +955,11 @@ export class GlobeRenderer {
       this._fpLon = ((this._fpLon + 180) % 360 + 360) % 360 - 180;
     }
 
-    // Stand on the surface as it is drawn: flat triangles, with the sea at sea level.
+    // Stand on the surface as it is drawn, with the sea at sea level.
     const latR = this._fpLat * (Math.PI / 180);
     const lonR = this._fpLon * (Math.PI / 180);
-    const camR = this._drawnRadius(
-      Math.cos(latR) * Math.cos(lonR), Math.sin(latR), Math.cos(latR) * Math.sin(lonR)) + EYE_HEIGHT;
+    const camR = this.view.surfaceRadius(
+      [Math.cos(latR) * Math.cos(lonR), Math.sin(latR), Math.cos(latR) * Math.sin(lonR)]) + EYE_HEIGHT + this._fpDrop;
     const cx = camR * Math.cos(latR) * Math.cos(lonR);
     const cy = camR * Math.sin(latR);
     const cz = camR * Math.cos(latR) * Math.sin(lonR);
@@ -962,8 +974,15 @@ export class GlobeRenderer {
     );
     const east = new THREE.Vector3(-Math.sin(lonR), 0, Math.cos(lonR));
 
+    // Come down smoothly, lifting the gaze from the ground below to the horizon.
+    const left = this._fpDrop > 0 ? Math.log(1 + this._fpDrop / EYE_HEIGHT) / Math.log(1 + this._fpDropFrom / EYE_HEIGHT) : 0;
+    const now = performance.now();
+    const seconds = THREE.MathUtils.clamp((now - this._fpDropTime) / 1000, 1 / 60, 0.25); // about 1.5 s in all
+    this._fpDropTime = now;
+    this._fpDrop = this._fpDrop > EYE_HEIGHT ? this._fpDrop * Math.exp(-7.5 * seconds) : 0;
+
     // Compute look direction from yaw (horizontal) and pitch (vertical)
-    const pitchR = this._fpPitch * (Math.PI / 180);
+    const pitchR = THREE.MathUtils.lerp(this._fpPitch, -85, left) * (Math.PI / 180);
     const lookDir = new THREE.Vector3()
       .addScaledVector(north, Math.cos(pitchR) * Math.cos(yawRad))
       .addScaledVector(east, Math.cos(pitchR) * Math.sin(yawRad))
@@ -971,28 +990,6 @@ export class GlobeRenderer {
 
     this.camera.up.copy(up);
     this.camera.lookAt(cx + lookDir.x, cy + lookDir.y, cz + lookDir.z);
-  }
-
-  /** Distance from the globe's centre to the drawn surface in a direction. */
-  private _drawnRadius(x: number, y: number, z: number): number {
-    return icosphereRadius([x, y, z], SUBDIVISION_LEVEL, (v) =>
-      1 + Math.max(0, this._filteredHeight(v)) * DISPLACEMENT_SCALE);
-  }
-
-  /** Height (m) as the vertex shader samples it: linear between cell centres. */
-  private _filteredHeight([x, y, z]: [number, number, number]): number {
-    const map = this._fpHeightMap;
-    if (!map) return 0;
-    const gs = this._fpHeightGridSize;
-    const s = (Math.atan2(z, x) / (2 * Math.PI) + 0.5) * gs - 0.5;
-    const t = (0.5 - Math.asin(THREE.MathUtils.clamp(y, -1, 1)) / Math.PI) * gs - 0.5;
-    const col = Math.floor(s), row = Math.floor(t);
-    const at = (r: number, c: number): number =>
-      map[THREE.MathUtils.clamp(r, 0, gs - 1) * gs + THREE.MathUtils.euclideanModulo(c, gs)];
-    const { lerp } = THREE.MathUtils;
-    return lerp(
-      lerp(at(row, col), at(row, col + 1), s - col),
-      lerp(at(row + 1, col), at(row + 1, col + 1), s - col), t - row);
   }
 
   // ── Wind animation ────────────────────────────────────────────────────────

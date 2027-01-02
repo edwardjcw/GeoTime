@@ -391,6 +391,13 @@ public sealed class ErosionEngine(int gridSize)
         }
     }
 
+    /// <summary>Most water (mm/yr) that the air can take up (Turc, 1954).</summary>
+    private static double MostEvaporation(double tempC)
+    {
+        var t = Math.Max(0, tempC);
+        return 300 + 25 * t + 0.05 * t * t * t;
+    }
+
     /// <summary>
     /// Water (mm/yr) left to run off after evaporation, from Turc's (1954) annual balance: deserts
     /// shed almost nothing, cold and rainy land most of what falls.
@@ -398,9 +405,7 @@ public sealed class ErosionEngine(int gridSize)
     internal static double Runoff(double tempC, double precipMm)
     {
         if (precipMm <= 0) return 0;
-        var t = Math.Max(0, tempC);
-        var limit = 300 + 25 * t + 0.05 * t * t * t; // most that can evaporate
-        var ratio = precipMm / limit;
+        var ratio = precipMm / MostEvaporation(tempC);
         return ratio * ratio < 0.1 ? 0 : precipMm - precipMm / Math.Sqrt(0.9 + ratio * ratio);
     }
 
@@ -424,6 +429,54 @@ public sealed class ErosionEngine(int gridSize)
         }
     }
 
+    /// <summary>
+    /// Rivers and lakes on the current surface. A hollow holds a lake only when at least as much water
+    /// flows in as evaporates from it; otherwise it is a dry basin.
+    /// </summary>
+    public WaterMaps FindWater(SimulationState state)
+    {
+        const double SecondsPerYear = 3.156e7;
+        var hm = state.HeightMap;
+        ComputeFlowGraph(hm);
+        OrderDownstream();
+        ComputeDrainageArea(hm, state);
+        var maps = new WaterMaps(new float[hm.Length], new sbyte[hm.Length], new float[hm.Length]);
+
+        // Each lake's area and thirst, summed on the way down to its outlet and handed back up.
+        var thirst = new double[hm.Length];
+        var holds = new bool[hm.Length];
+        foreach (var i in _order)
+        {
+            if (hm[i] < 0) continue;
+            maps.Discharge[i] = (float)(_areaKm2[i] * 1000 * ReferenceRunoffMm / SecondsPerYear);
+            if (!(_water[i] > hm[i])) continue;
+            thirst[i] += GridGeometry.CellAreaKm2(i, gridSize)
+                * (MostEvaporation(state.TemperatureMap[i]) - state.PrecipitationMap[i]) / ReferenceRunoffMm;
+            if (SameLake(i)) thirst[_downstream[i]] += thirst[i];
+        }
+        for (var k = _order.Length - 1; k >= 0; k--)
+        {
+            var i = _order[k];
+            var ds = _downstream[i];
+            maps.Downstream[i] = (sbyte)(hm[i] < 0 || ds < 0 ? -1 : Neighbour(i, ds));
+            if (hm[i] < 0 || !(_water[i] > hm[i])) continue;
+            holds[i] = SameLake(i) ? holds[ds] : _areaKm2[i] >= thirst[i];
+            if (holds[i]) maps.LakeDepth[i] = _water[i] - hm[i];
+        }
+        return maps;
+
+        bool SameLake(int i) => _downstream[i] is >= 0 and var ds && _water[ds] > hm[ds] && _water[ds] == _water[i];
+
+        int Neighbour(int from, int to)
+        {
+            var dr = to / gridSize - from / gridSize;
+            var dc = (to - from) % gridSize;
+            if (dc > 1) dc -= gridSize;
+            if (dc < -1) dc += gridSize;
+            return (dr + 1) * 3 + dc + 1;
+        }
+    }
+
     /// <summary>Drainage area (in cells) for a height map; exposed for tests.</summary>
     public float[] ComputeDrainageAreaFor(float[] heightMap)
     {
@@ -433,6 +486,12 @@ public sealed class ErosionEngine(int gridSize)
         return (float[])_area.Clone();
     }
 }
+
+/// <summary>
+/// River discharge (m³/s), the neighbour each land cell drains to (3 per row from the north-west, 0 to 8;
+/// -1 for none), and lake depth (m).
+/// </summary>
+public sealed record WaterMaps(float[] Discharge, sbyte[] Downstream, float[] LakeDepth);
 
 public sealed class ErosionResult
 {

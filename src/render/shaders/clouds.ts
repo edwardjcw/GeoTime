@@ -1,6 +1,7 @@
 // Clouds: the simulated cover, broken up into cells, streaks and swirls.
 
 import { atmosphereGlsl } from './atmosphere';
+import { terrainGlsl } from './terrain';
 
 export const cloudBakeVertexShader = /* glsl */ `
 varying vec2 vUv;
@@ -105,12 +106,24 @@ void main() {
 export const cloudFragmentShader = /* glsl */ `
 ${atmosphereGlsl}
 ${cloudLookupGlsl}
+${terrainGlsl}
+uniform float uPixelAngle;
+uniform float uFinest;
 varying vec3 vPosition;
 
 void main() {
   vec3 p = normalize(vPosition);
   float thick = cloudAt(p);
   if (thick < 0.004) discard;
+  // Billows too small for the baked picture, strongest at the edges of clouds.
+  float pixel = distance(vPosition, cameraPosition) * uPixelAngle, billow = 0.0, size = 1.0;
+  for (int i = 2; i < 9; i++) {
+    float share = octaveShare(i, max(pixel, uFinest));
+    if (share <= 0.0) break;
+    billow += size * share * octaveAt(i, p - uNadir).x;
+    size *= 0.65;
+  }
+  thick = clamp(thick + 2.4 * billow * thick * (1.0 - 0.6 * thick), 0.0, 1.0);
 
   float sunHeight = dot(p, uSunDirection);
   // Tops facing the sun are bright and the far sides grey: compare with the cloud a little sunward.

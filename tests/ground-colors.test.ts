@@ -10,7 +10,8 @@ function look({ temp, rain, kg = 0, rock = RockType.IGN_GRANITE, soil = 255, ice
     heightMap: new Float32Array([100]),
     temperatureMap: new Float32Array([temp]), precipitationMap: new Float32Array([rain]),
     biomass: new Uint8Array([(kg / 40) * 255]), landIce: new Uint8Array([ice]),
-    rockType: new Uint8Array([rock]), soil: new Uint8Array([soil]), cloudCover: new Uint8Array(1), oxygen,
+    rockType: new Uint8Array([rock]), soil: new Uint8Array([soil]), cloudCover: new Uint8Array(1),
+    riverFlow: new Uint8Array(1), riverDirection: new Uint8Array(1).fill(255), lakeDepth: new Uint8Array(1), oxygen,
   }, 1);
   return { r, g, b, snow };
 }
@@ -58,7 +59,8 @@ describe('groundColors', () => {
       heightMap: Float32Array.from({ length: n }, (_, i) => (land(i) ? 100 : -100)),
       temperatureMap: new Float32Array(n).fill(25), precipitationMap: new Float32Array(n).fill(2000),
       biomass: bytes((i) => (land(i) ? 240 : 0)), soil: bytes((i) => (land(i) ? 200 : 0)),
-      landIce: bytes(() => 0), rockType: bytes((i) => (land(i) ? RockType.IGN_GRANITE : RockType.IGN_BASALT)), cloudCover: bytes(() => 0), oxygen: 0.2,
+      landIce: bytes(() => 0), rockType: bytes((i) => (land(i) ? RockType.IGN_GRANITE : RockType.IGN_BASALT)), cloudCover: bytes(() => 0),
+      riverFlow: bytes(() => 0), riverDirection: bytes(() => 255), lakeDepth: bytes(() => 0), oxygen: 0.2,
     }, size);
     const cell = (col: number) => [...rgba.slice((3 * size + col) * 4, (3 * size + col) * 4 + 4)];
     for (const col of [3, 4, 6, 7]) expect(cell(col)).toEqual(cell(1));

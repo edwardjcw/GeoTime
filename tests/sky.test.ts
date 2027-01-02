@@ -6,7 +6,7 @@ import { ATMOSPHERE_TOP, CLOUD_RADIUS } from '../src/render/shaders/atmosphere';
 
 function setUp() {
   const scene = new THREE.Scene();
-  const sky = new Sky(scene, new THREE.Vector3(1, 0, 0), skyQuality('SwiftShader'));
+  const sky = new Sky(scene, new THREE.Vector3(1, 0, 0), skyQuality('SwiftShader'), {});
   const drawn: unknown[] = [];
   const renderer = {
     getRenderTarget: () => null, setRenderTarget: () => {}, render: (what: unknown) => drawn.push(what),
