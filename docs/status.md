@@ -1,5 +1,82 @@
 # GeoTime — docs/status.md
 
+## Deep Time: An Ageing Sun, Living Air, Ice, Impacts, and Terrain That Follows the Rock (2027-01-02)
+
+Takes up the three main limits left after R7 and the geological and atmospheric processes that an audit found missing. Images: [`images/deep-time.png`](images/deep-time.png).
+
+### What was missing
+
+- The Sun never changed. It was [about 30% fainter 4 Ga ago](https://pmc.ncbi.nlm.nih.gov/articles/PMC5910859).
+- CO₂ followed a fixed budget instead of the balance between volcanoes and dissolving rock, and methane did not warm anything.
+- A sine wave of 100 Ma stood in for Milankovitch cycles. Real ones last up to 0.4 Ma, far less than a step, so it is gone.
+- Impact events had layers, labels and an overlay, but nothing ever caused one.
+- Ice grew so slowly that no sheet formed, and it took no water from the sea.
+- Rivers cut granite and loose dust at the same speed.
+- Oceans carried no heat.
+
+### Changed behaviour
+
+**Climate and air**
+
+- **Sun** (`ClimateEngine.SunBrightness`): from 72% of today's brightness to 100%.
+- **Greenhouse**: CO₂ after [Byrne and Goldblatt (2014)](https://dspace.library.uvic.ca/items/43f3473d-4cfa-478f-9210-49ec85892c4f), which gives their 38 W/m² at 50,000 ppm, and methane.
+- **Carbon cycle** (`CarbonCycle`): outgassing against rock that dissolves faster where it is warm, wet and overgrown. Half of the outgassing follows the eruptions of the simulation, averaged over 10 Ma. New planets start in balance, with about 0.8 bar of CO₂.
+- **Methane** follows life in the sea, and falls about a thousandfold when oxygen rises.
+- **Ocean gyres** warm the west of subtropical seas and the east of subpolar ones by up to 6 °C. Wind carries that ashore.
+
+**Ground**
+
+- **Ice sheets** (`GlacialEngine`) take the [profile of Nye (1957)](https://data.cresis.ku.edu/education/courses/glacier_dynamics/Nye1957.pdf) on land that stays frozen. The sea falls by the water they hold.
+- **Impacts** (`ImpactEngine`): numbers follow the [dated surface of the Moon](https://arxiv.org/pdf/2303.17736), so most fall before 3.8 Ga. Only craters wider than 100 km are simulated. A crater's rock lands around it. The log names only those so large that they come less than once per Ma, and labels those of the last 10 Ma.
+- **Rock hardness** (`RockStrength`): rivers cut each cell at the speed of the rock that crops out there, after [Moosdorf and others (2018)](https://data.mendeley.com/datasets/y8g64m2v52). Colours also use that rock now, not the basement.
+
+**Picture**
+
+- **Fine terrain** (`landforms.ts`) is tall on hard rock, low on shale, rounded under soil, smooth under ice, and has dunes where it is dry, sandy and bare, tallest where it is windy. Each planet has its own pattern.
+- **Valleys**: rivers cut into the fine terrain, in the mesh, in the shading and under the viewer's feet. Lakes are level.
+- **Clouds** drift with the simulated wind, about 350 km a minute from orbit and slowly seen from the ground. Heaps, sheets, and thin or dense cloud follow the simulated cloud type. Lows stand where warm air meets cold, and cyclones over sea warmer than 26.5 °C.
+- **Air** (`weather.ts`): the sky follows pressure, CO₂, ozone and the Sun. Orange [haze forms where methane exceeds a tenth of CO₂](https://arxiv.org/pdf/2310.06818). The sea is [greenish from iron rust](https://www.ncbi.nlm.nih.gov/pmc/articles/PMC11976284/) until oxygen rises.
+- **State bundle**: three more byte maps (wind east, wind north, cloud type) and five numbers (oxygen, CO₂, methane, time, pattern) in place of one; now 5.8 MB.
+- Software renderers, and people who ask for reduced motion, get clouds that stand still.
+
+### Result (512 grid, seeds 42 / 7 / 1234, steps of 50 Ma)
+
+| Ga ago | Mean °C | CO₂, ppm | Methane, ppm | O₂, share | Land, % | Under ice, % |
+|---|---|---|---|---|---|---|
+| 4.5 (start) | 7.6 / 7.6 / 7.9 | 830,000 / 840,000 / 860,000 | 0 | 0 | 28 / 28 / 27 | 0 |
+| 3.5 | 21.9 / 22.3 / 22.7 | 253,000 / 252,000 / 242,000 | 840 | 0 | 37 / 34 / 36 | 0 |
+| 2.5 | 17.2 / 16.7 / 17.3 | 51,000 / 56,000 / 49,000 | 840 | 0 | 40 / 35 / 41 | 1.4 / 2.2 / 0.4 |
+| 2.0 | 13.4 / 6.7 / 6.9 | 56,000 / 49,000 / 47,000 | 3-4 | 0.03-0.04 | 45 / 37 / 44 | 12 / 9 / 10 |
+| 1.5 | 4.1 / 4.3 / 5.4 | 9,800 / 9,500 / 12,300 | 2 | 0.06-0.08 | 45 / 38 / 42 | 13 / 10 / 8 |
+| 0.5 | 9.4 / 10.6 / 10.3 | 1,600 / 1,800 / 1,800 | 0.8 | 0.24 | 38 / 39 / 35 | 6 / 4 / 2 |
+| Today | 15.8 / 16.7 / 15.9 | 550 / 750 / 550 | 0.8 | 0.28 | 35 / 35 / 34 | 1 / 2 / 1 |
+
+- The cold begins when oxygen rises near 2.3 Ga and destroys the methane. The planets recover at their own pace: at 2.25 Ga they stood at 17, 24 and 11 °C.
+- At their largest, the ice sheets lowered the sea by 300, 260 and 200 m.
+- Impacts numbered some 500 by 4 Ga and then faded.
+
+### Proof
+
+- Backend: 638 of 638 tests on the CPU. In automatic (GPU) mode 637 passed in the full run; `ProcessRunner_LargeOutputOnBothPipes_DoesNotDeadlock`, which starts a command window and has nothing to do with this change, ran out of its 60 seconds while the machine was fully loaded, and passed when run again later.
+- Frontend: 536 of 536 tests, type check and build.
+- Browser: 116 of 116 tests. The one that zooms to the ground (60 seconds allowed) took 58 seconds with three groups running at once on a loaded machine, and about 15 when run alone. Before this change it had already run out of time once on CI.
+- Step time: no slower than before the change, measured side by side on a loaded machine (780 against 790 ms a step, 20 to 80 Ma after the start, when impacts are most frequent).
+- Drawing: 60 frames a second on an RTX 2070 in every view tried. Without a graphics card, frames take about 0.6 times as long as before the change, because that setting now uses a coarser mesh and 0.4 of the screen's resolution instead of 0.5.
+
+### Risks and open points
+
+- Still missing: the lengthening day, seasons, bedrock sinking under ice, and ice ages shorter than a step.
+- Land plants spread as soon as oxygen allows, near 2 Ga. That is 1.5 Ga earlier than on the Earth, and it speeds up weathering from then on.
+- The pattern of hills, dunes and clouds is still invented between grid cells; only its character comes from the simulation.
+- From 2 to 1 Ga ago the planets are at 4 to 7 °C with large ice sheets. Rocks on the Earth show little ice for most of that time, so a warming process is probably missing, or weathering is too strong.
+- Haze only colours the sky. On the early Earth it may also have cooled the ground.
+- The methane, crater depth and ejecta formulas and the weathering constants come from the standard literature but were written from memory and not checked against the papers.
+- In steps of 50 to 100 Ma the first two or three steps of a new planet swing between about 9 and 30 °C before the climate settles. Steps of 10 Ma or less do not do this.
+
+### Unreal impact
+
+None needed: Unreal does not read the state bundle. It shows the changed heights, but none of the new air, clouds, valleys or landforms. `GeoLogEntry` has a new optional `sizeKm`.
+
 ## Visual Realism R6 and R7: Detail Close Up, Rivers and Lakes (2027-01-02)
 
 Zooming runs smoothly from orbit to eye height, and large rivers and lakes show. Images: [`images/r6-sky-and-detail.png`](images/r6-sky-and-detail.png).

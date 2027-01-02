@@ -27,7 +27,7 @@ export interface SkyQuality {
   spokes: number;
 }
 const HIGH: SkyQuality = { airSteps: 12, drift: true, antialias: true, finest: 0, resolution: 1, cloudTexture: 4096, rings: 260, spokes: 360 };
-const LOW: SkyQuality = { airSteps: 3, drift: false, antialias: false, finest: 0.0016, resolution: 0.5, cloudTexture: 1024, rings: 140, spokes: 180 };
+const LOW: SkyQuality = { airSteps: 3, drift: false, antialias: false, finest: 0.0016, resolution: 0.4, cloudTexture: 1024, rings: 96, spokes: 120 };
 
 export function skyQuality(rendererName: string): SkyQuality {
   return /swiftshader|llvmpipe|software|basic render/i.test(rendererName) ? LOW : HIGH;

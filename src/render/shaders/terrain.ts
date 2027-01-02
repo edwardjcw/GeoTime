@@ -154,13 +154,13 @@ void addWater(inout Terrain t, inout vec2 uphill, float land, float relief, floa
   Stream here = streamAt(cell, size);
   vec2 end = 0.5 * vec2(here.next) * metres;
   float level0 = heightAt(cell, size), mouth = crossing(level0, heightAt(cell + here.next, size));
+  Stream around[9];
   for (int k = 0; k < 9; k++) {
     ivec2 from = ivec2(k % 3 - 1, k / 3 - 1);
     Stream there = here; // k = 4 is the spring in this cell
-    if (k != 4) {
-      there = streamAt(cell + from, size);
-      if (there.next != -from) continue;
-    }
+    if (k != 4) there = streamAt(cell + from, size);
+    around[k] = there;
+    if (k != 4 && there.next != -from) continue;
     if (!shows(max(there.flow, here.flow * step(0.5, there.flow)), relief, finestM, pixelM)) continue;
     vec2 a = 0.5 * vec2(from) * metres, before = a, way = vec2(1e9);
     float spring = k == 4 ? level0 : crossing(heightAt(cell + from, size), level0), along = 0.0;
@@ -178,7 +178,7 @@ void addWater(inout Terrain t, inout vec2 uphill, float land, float relief, floa
   // Rivers that slip past a corner of this cell, between two of its neighbours.
   for (int k = 0; k < 4; k++) {
     ivec2 corner = ivec2(k & 1, k >> 1) * 2 - 1;
-    Stream a = streamAt(cell + ivec2(corner.x, 0), size), b = streamAt(cell + ivec2(0, corner.y), size);
+    Stream a = around[4 + corner.x], b = around[4 + 3 * corner.y];
     bool down = a.next == ivec2(-corner.x, corner.y), up = b.next == ivec2(corner.x, -corner.y);
     if (!down && !up) continue;
     float flow = down ? a.flow : b.flow;
